@@ -6,8 +6,8 @@ import { ChatInput } from './components/ChatInput'
 const SESSION_ID = `session-${Math.random().toString(36).slice(2, 10)}`
 
 const REGIONS: { value: Region; label: string }[] = [
-  { value: 'US', label: 'US' },
   { value: 'IN', label: 'India' },
+  { value: 'US', label: 'US' },
   { value: 'BOTH', label: 'Global' },
 ]
 
@@ -22,7 +22,7 @@ function LogoMark({ className = 'w-9 h-9' }: { className?: string }) {
 }
 
 export default function App() {
-  const [region, setRegion] = useState<Region>('US')
+  const [region, setRegion] = useState<Region>('IN')
   const { messages, isLoading, sendMessage, stopStreaming, clearChat } = useChat(SESSION_ID, region)
   const bottomRef = useRef<HTMLDivElement>(null)
   const isEmpty = messages.length === 0
