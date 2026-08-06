@@ -2,20 +2,23 @@
 PostgreSQL / Supabase connector.
 
 Handles:
-- Initializing the Supabase client
-- Upserting scraped CreditCard records
-- Executing dynamic SQL filter queries built by the RAG router
+- A cached Supabase client
+- Upserting CreditCard records (resiliently — one bad row can't drop a batch)
+- Executing dynamic filter queries built by the RAG router
+- The search agent's per-(region, card_type) cache ledger
+
+The canonical DDL lives in docs/schema.sql; run scripts/migrate.py to apply it.
 """
 
 from __future__ import annotations
 
 import logging
 import os
+import threading
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from dotenv import load_dotenv
-from pydantic import ValidationError
 from supabase import create_client, Client
 
 from app.models import CreditCard, Region
@@ -23,59 +26,48 @@ from app.models import CreditCard, Region
 load_dotenv()
 log = logging.getLogger("db")
 
-# SQL DDL — run once against your Supabase project (see docs/schema.sql)
-SCHEMA_DDL = """
-CREATE TABLE IF NOT EXISTS credit_cards (
-    id                      SERIAL PRIMARY KEY,
-    name                    TEXT NOT NULL,
-    issuer                  TEXT NOT NULL,
-    annual_fee              NUMERIC(10, 2) NOT NULL DEFAULT 0,
-    regular_apr_low         NUMERIC(5, 2)  NOT NULL DEFAULT 0,
-    regular_apr_high        NUMERIC(5, 2)  NOT NULL DEFAULT 0,
-    signup_bonus            TEXT,
-    signup_bonus_value_usd  NUMERIC(10, 2) DEFAULT 0,
-    travel_multiplier       NUMERIC(4, 2)  DEFAULT 1.0,
-    dining_multiplier       NUMERIC(4, 2)  DEFAULT 1.0,
-    groceries_multiplier    NUMERIC(4, 2)  DEFAULT 1.0,
-    gas_multiplier          NUMERIC(4, 2)  DEFAULT 1.0,
-    online_shopping_mult    NUMERIC(4, 2)  DEFAULT 1.0,
-    other_multiplier        NUMERIC(4, 2)  DEFAULT 1.0,
-    lounge_access           BOOLEAN        DEFAULT FALSE,
-    foreign_transaction_fee NUMERIC(4, 2)  DEFAULT 0,
-    credit_score_required   TEXT           DEFAULT 'Good',
-    source_url              TEXT,
-    description             TEXT,
-    created_at              TIMESTAMPTZ    DEFAULT NOW(),
-    updated_at              TIMESTAMPTZ    DEFAULT NOW(),
-    UNIQUE(name, issuer)
-);
+CARDS_TABLE = "credit_cards"
+SEARCH_CACHE_TABLE = "search_cache"
+GENERIC_CARD_TYPE = "_generic"
 
--- Trigger to keep updated_at fresh
-CREATE OR REPLACE FUNCTION update_updated_at()
-RETURNS TRIGGER LANGUAGE plpgsql AS $$
-BEGIN NEW.updated_at = NOW(); RETURN NEW; END;
-$$;
+_client: Client | None = None
+_client_lock = threading.Lock()
 
-DROP TRIGGER IF EXISTS trg_cards_updated_at ON credit_cards;
-CREATE TRIGGER trg_cards_updated_at
-    BEFORE UPDATE ON credit_cards
-    FOR EACH ROW EXECUTE FUNCTION update_updated_at();
-"""
+# Set once if the search_cache table is missing, so we stop retrying it every
+# request and fall back to the data_fetched_at heuristic instead.
+_search_cache_available = True
 
 
 def get_client() -> Client:
-    """Return an authenticated Supabase client. Raises if env vars are missing."""
-    url = os.environ.get("SUPABASE_URL")
-    key = os.environ.get("SUPABASE_ANON_KEY")
-    if not url or not key:
-        raise EnvironmentError(
-            "SUPABASE_URL and SUPABASE_ANON_KEY must be set in your .env file."
-        )
-    return create_client(url, key)
+    """Return a cached, authenticated Supabase client. Raises if env vars are missing."""
+    global _client
+    if _client is not None:
+        return _client
 
+    with _client_lock:
+        if _client is None:
+            url = os.environ.get("SUPABASE_URL")
+            key = os.environ.get("SUPABASE_ANON_KEY")
+            if not url or not key:
+                raise EnvironmentError(
+                    "SUPABASE_URL and SUPABASE_ANON_KEY must be set in your .env file."
+                )
+            _client = create_client(url, key)
+    return _client
+
+
+# ---------------------------------------------------------------------------
+# Cards
+# ---------------------------------------------------------------------------
 
 def _card_to_row(card: CreditCard) -> dict[str, Any]:
-    """Flatten a CreditCard Pydantic model into a flat DB row dict."""
+    """
+    Flatten a CreditCard into a DB row.
+
+    None values are written as SQL NULL on purpose: "fee not disclosed" must
+    not become "fee is zero", which is how the bot ended up calling paid cards
+    free.
+    """
     m = card.reward_multipliers
     return {
         "name": card.name,
@@ -85,6 +77,7 @@ def _card_to_row(card: CreditCard) -> dict[str, Any]:
         "regular_apr_high": card.regular_apr_high,
         "signup_bonus": card.signup_bonus,
         "signup_bonus_value_usd": card.signup_bonus_value_usd,
+        "signup_bonus_value_local": card.signup_bonus_value_local,
         "travel_multiplier": m.travel,
         "dining_multiplier": m.dining,
         "groceries_multiplier": m.groceries,
@@ -96,7 +89,6 @@ def _card_to_row(card: CreditCard) -> dict[str, Any]:
         "credit_score_required": card.credit_score_required,
         "source_url": card.source_url,
         "description": card.description,
-        # Phase 3: multi-region fields
         "region": card.region.value,
         "currency": card.currency,
         "reward_type": card.reward_type,
@@ -113,131 +105,260 @@ def _card_to_row(card: CreditCard) -> dict[str, Any]:
     }
 
 
-def upsert_cards(cards: list[CreditCard]) -> list[dict[str, Any]]:
+def upsert_cards(cards: list[CreditCard], chunk_size: int = 25) -> list[dict[str, Any]]:
     """
-    Upsert a batch of CreditCard objects into Supabase.
-    Conflict resolution is on (name, issuer) — updates existing records.
-    Returns the upserted rows.
+    Upsert CreditCards into Supabase, conflicting on (name, issuer).
+
+    Batches are retried row-by-row on failure. A single card violating a CHECK
+    constraint used to reject the entire batch, so an eight-card search
+    silently persisted nothing and left the cache stale — which made the agent
+    re-run the same failing search on every subsequent message.
     """
     if not cards:
         return []
 
     client = get_client()
     rows = [_card_to_row(c) for c in cards]
+    upserted: list[dict[str, Any]] = []
 
+    for start in range(0, len(rows), chunk_size):
+        chunk = rows[start : start + chunk_size]
+        try:
+            response = client.table(CARDS_TABLE).upsert(chunk, on_conflict="name,issuer").execute()
+            upserted.extend(response.data or [])
+        except Exception as exc:  # noqa: BLE001 — isolate the offending row(s)
+            log.warning("Batch upsert of %d row(s) failed (%s) — retrying individually", len(chunk), exc)
+            for row in chunk:
+                try:
+                    response = (
+                        client.table(CARDS_TABLE).upsert(row, on_conflict="name,issuer").execute()
+                    )
+                    upserted.extend(response.data or [])
+                except Exception as row_exc:  # noqa: BLE001
+                    log.error("Dropping card '%s' (%s): %s", row.get("name"), row.get("issuer"), row_exc)
+
+    log.info("Upserted %d/%d card(s) to Supabase", len(upserted), len(rows))
+    return upserted
+
+
+def _typed(value: str) -> Any:
+    """Coerce a filter value string to the type PostgREST expects."""
+    lowered = value.lower()
+    if lowered in ("true", "false"):
+        return lowered == "true"
+    if lowered in ("null", "none"):
+        return "null"
     try:
-        response = (
-            client.table("credit_cards")
-            .upsert(rows, on_conflict="name,issuer")
-            .execute()
-        )
-        log.info("Upserted %d card(s) to Supabase", len(rows))
-        return response.data
-    except Exception as exc:  # noqa: BLE001
-        log.error("Supabase upsert failed: %s", exc)
-        raise
+        return float(value)
+    except ValueError:
+        return value
 
 
-def query_cards_by_filter(where_clause: str, limit: int = 20) -> list[dict[str, Any]]:
+def query_cards_by_filter(
+    where_clause: str,
+    limit: int = 20,
+    order_by: str | None = None,
+    order_desc: bool = False,
+) -> list[dict[str, Any]]:
     """
-    Execute a parameterised query against credit_cards using a WHERE clause
-    fragment generated by the intent router.
+    Run a filter query built by the intent router.
 
-    The where_clause is appended to a safe base query via Supabase's PostgREST
-    filter syntax. For complex clauses we fall back to a raw RPC call.
+    *where_clause* is a comma-separated list of PostgREST "column.op.value"
+    triples, e.g. "annual_fee.lte.100,lounge_access.eq.true".
 
-    Example where_clause produced by router:
-        "annual_fee.lte.100,lounge_access.eq.true"
-    This uses Supabase's column.operator.value filter chaining.
+    *order_by* matters more than it looks: without it Postgres returns rows in
+    arbitrary order, so "the cheapest card under ₹5000" was answered from an
+    arbitrary five rows. NULLs always sort last so unknown fees never win a
+    "cheapest" query.
     """
     client = get_client()
+    query = client.table(CARDS_TABLE).select("*")
+
+    for condition in where_clause.split(","):
+        condition = condition.strip()
+        if not condition:
+            continue
+        parts = condition.split(".", 2)
+        if len(parts) != 3:
+            log.warning("Skipping malformed filter condition: %s", condition)
+            continue
+        col, op, val = parts
+        query = query.filter(col, op, _typed(val))
+
+    if order_by:
+        try:
+            query = query.order(order_by, desc=order_desc, nullsfirst=False)
+        except TypeError:  # older postgrest-py without nullsfirst
+            query = query.order(order_by, desc=order_desc)
 
     try:
-        query = client.table("credit_cards").select("*")
-
-        # where_clause is a comma-separated list of "column.op.value" triples
-        for condition in where_clause.split(","):
-            condition = condition.strip()
-            if not condition:
-                continue
-            parts = condition.split(".", 2)
-            if len(parts) != 3:
-                log.warning("Skipping malformed filter condition: %s", condition)
-                continue
-            col, op, val = parts
-            # Type-cast numeric strings
-            typed_val: Any = val
-            try:
-                typed_val = float(val)
-            except ValueError:
-                if val.lower() == "true":
-                    typed_val = True
-                elif val.lower() == "false":
-                    typed_val = False
-
-            query = query.filter(col, op, typed_val)
-
         response = query.limit(limit).execute()
-        log.info(
-            "SQL query returned %d row(s) for filter: %s",
-            len(response.data),
-            where_clause,
-        )
-        return response.data
-
     except Exception as exc:  # noqa: BLE001
         log.error("Supabase query failed for filter '%s': %s", where_clause, exc)
         raise
 
-
-def get_all_cards(limit: int = 500) -> list[dict[str, Any]]:
-    """Fetch all cards — used to rebuild the FAISS index from the DB."""
-    client = get_client()
-    response = client.table("credit_cards").select("*").limit(limit).execute()
+    log.info("SQL query returned %d row(s) for filter: %s", len(response.data), where_clause)
     return response.data
 
 
-# ---------------------------------------------------------------------------
-# Phase 3: cache-TTL helpers for the web search agent
-# ---------------------------------------------------------------------------
-
-def is_cache_stale(region: Region | str, hours: int = 24) -> bool:
+def get_all_cards(limit: int | None = None, page_size: int = 1000) -> list[dict[str, Any]]:
     """
-    True if NO card for *region* was fetched within the last *hours*.
-    The agent uses this to decide whether to hit Tavily or serve cached rows.
-    Fails open (stale) so a DB error triggers a fresh search rather than
-    silently serving nothing.
-    """
-    region_value = region.value if isinstance(region, Region) else region
-    cutoff = (datetime.now(timezone.utc) - timedelta(hours=hours)).isoformat()
+    Fetch every card, paginating past PostgREST's default row cap.
 
-    try:
-        client = get_client()
+    The old hard limit of 500 silently truncated the FAISS index once the
+    table grew past it.
+    """
+    client = get_client()
+    rows: list[dict[str, Any]] = []
+    offset = 0
+
+    while True:
+        end = offset + page_size - 1
         response = (
-            client.table("credit_cards")
+            client.table(CARDS_TABLE)
+            .select("*")
+            .order("id", desc=False)
+            .range(offset, end)
+            .execute()
+        )
+        batch = response.data or []
+        rows.extend(batch)
+        if len(batch) < page_size or (limit is not None and len(rows) >= limit):
+            break
+        offset += page_size
+
+    return rows[:limit] if limit is not None else rows
+
+
+def count_cards_by_region() -> dict[str, int]:
+    """Row counts per region — surfaced on /health."""
+    client = get_client()
+    counts: dict[str, int] = {}
+    for region in (Region.US, Region.IN):
+        response = (
+            client.table(CARDS_TABLE)
+            .select("id", count="exact")
+            .eq("region", region.value)
+            .limit(1)
+            .execute()
+        )
+        counts[region.value] = response.count or 0
+    return counts
+
+
+# ---------------------------------------------------------------------------
+# Search-agent cache ledger
+# ---------------------------------------------------------------------------
+
+def _normalise_card_type(card_type: str | None) -> str:
+    return (card_type or GENERIC_CARD_TYPE).strip().lower() or GENERIC_CARD_TYPE
+
+
+def is_search_stale(
+    region: Region | str,
+    card_type: str | None = None,
+    hours: int = 24,
+    empty_retry_hours: int = 6,
+) -> bool:
+    """
+    True if this (region, card_type) slice hasn't been searched recently.
+
+    Scoping the TTL to the card type fixes two opposite failures of the old
+    region-wide check:
+
+    - One "fuel cards India" search marked *all* of India fresh for 24h, so a
+      travel query minutes later never fetched travel data.
+    - A search that extracted zero cards stored nothing, so the region stayed
+      permanently stale and fired Tavily on literally every message. Empty
+      results are now recorded too, with a shorter retry window.
+    """
+    global _search_cache_available
+
+    region_value = region.value if isinstance(region, Region) else region
+    slice_type = _normalise_card_type(card_type)
+
+    if _search_cache_available:
+        try:
+            response = (
+                get_client()
+                .table(SEARCH_CACHE_TABLE)
+                .select("fetched_at,cards_found")
+                .eq("region", region_value)
+                .eq("card_type", slice_type)
+                .limit(1)
+                .execute()
+            )
+            rows = response.data or []
+            if not rows:
+                log.info("Search cache MISS region=%s type=%s", region_value, slice_type)
+                return True
+
+            fetched_at = _parse_ts(rows[0].get("fetched_at"))
+            if fetched_at is None:
+                return True
+
+            ttl = hours if (rows[0].get("cards_found") or 0) > 0 else empty_retry_hours
+            age_hours = (datetime.now(timezone.utc) - fetched_at).total_seconds() / 3600
+            stale = age_hours >= ttl
+            log.info(
+                "Search cache region=%s type=%s age=%.1fh ttl=%dh → %s",
+                region_value, slice_type, age_hours, ttl, "STALE" if stale else "fresh",
+            )
+            return stale
+        except Exception as exc:  # noqa: BLE001
+            _search_cache_available = False
+            log.warning(
+                "search_cache table unavailable (%s) — falling back to data_fetched_at. "
+                "Run scripts/migrate.py to enable per-card-type caching.", exc,
+            )
+
+    return _is_region_stale_fallback(region_value, hours)
+
+
+def mark_search_complete(region: Region | str, card_type: str | None, cards_found: int) -> None:
+    """Record a completed search so the TTL starts, even when it found nothing."""
+    if not _search_cache_available:
+        return
+    region_value = region.value if isinstance(region, Region) else region
+    try:
+        get_client().table(SEARCH_CACHE_TABLE).upsert(
+            {
+                "region": region_value,
+                "card_type": _normalise_card_type(card_type),
+                "fetched_at": datetime.now(timezone.utc).isoformat(),
+                "cards_found": cards_found,
+            },
+            on_conflict="region,card_type",
+        ).execute()
+    except Exception as exc:  # noqa: BLE001 — never break the chat over bookkeeping
+        log.warning("Could not record search cache entry: %s", exc)
+
+
+def _parse_ts(raw: Any) -> datetime | None:
+    if not raw:
+        return None
+    try:
+        parsed = datetime.fromisoformat(str(raw).replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return parsed if parsed.tzinfo else parsed.replace(tzinfo=timezone.utc)
+
+
+def _is_region_stale_fallback(region_value: str, hours: int) -> bool:
+    """Pre-search_cache behaviour: is any card in this region fresh enough?"""
+    cutoff = (datetime.now(timezone.utc) - timedelta(hours=hours)).isoformat()
+    try:
+        response = (
+            get_client()
+            .table(CARDS_TABLE)
             .select("id", count="exact")
             .eq("region", region_value)
             .gte("data_fetched_at", cutoff)
             .limit(1)
             .execute()
         )
-        fresh_count = response.count if response.count is not None else len(response.data)
-        log.info("Cache check region=%s: %d fresh row(s) within %dh", region_value, fresh_count, hours)
-        return fresh_count == 0
+        fresh = response.count if response.count is not None else len(response.data)
+        return fresh == 0
     except Exception as exc:  # noqa: BLE001
         log.error("Cache staleness check failed (treating as stale): %s", exc)
         return True
-
-
-def get_cards_by_region(region: Region | str, limit: int = 50) -> list[dict[str, Any]]:
-    """Fetch cards for one region — used to serve cached data without a search."""
-    region_value = region.value if isinstance(region, Region) else region
-    client = get_client()
-    response = (
-        client.table("credit_cards")
-        .select("*")
-        .eq("region", region_value)
-        .limit(limit)
-        .execute()
-    )
-    return response.data

@@ -1,131 +1,205 @@
 """
-Hybrid RAG Router — Intent classification and dual-retrieval orchestration.
+Hybrid RAG Router — intent classification and dual-retrieval orchestration.
 
-Intent classification is done LOCALLY with regex — zero Gemini API calls.
-This saves 1 of the 3 API calls that previously fired per user message.
+Intent classification is done LOCALLY with regex — zero LLM API calls.
 
 Router logic:
   "sql"    → query contains numeric comparisons or boolean flags only
   "vector" → query contains only qualitative/lifestyle preferences
   "hybrid" → query contains both, or is ambiguous (default safe choice)
+
+The numeric parsing is deliberately bilingual: "under ₹5,000", "below 2 lakh"
+and "under $100" all have to produce a filter. Only recognising `$\\d+` meant
+every rupee constraint from Indian users was silently dropped.
 """
 
 from __future__ import annotations
 
+import asyncio
+import functools
 import logging
 import re
 from typing import Any
 
 from app import db, vector_store
-from app.models import Region, RouterDecision
+from app.models import UNLIMITED, Region, RouterDecision
 
 log = logging.getLogger("router")
+
+
+# ---------------------------------------------------------------------------
+# Shared regex fragments
+# ---------------------------------------------------------------------------
+
+# ₹2,500 | Rs. 500 | $95 | 5k | 2.5 lakh | 1 crore | 10000
+_CURRENCY = r"(?:₹|rs\.?|inr|\$|usd)?\s*"
+_SCALE = r"(k|lakhs?|lacs?|l|crores?|cr)?"
+_AMOUNT = rf"{_CURRENCY}(\d[\d,]*(?:\.\d+)?)\s*{_SCALE}"
+
+_SCALE_FACTORS: dict[str, float] = {
+    "k": 1_000, "lakh": 100_000, "lakhs": 100_000, "lac": 100_000,
+    "lacs": 100_000, "l": 100_000, "crore": 10_000_000,
+    "crores": 10_000_000, "cr": 10_000_000,
+}
+
+_LTE_WORDS = (
+    r"under|below|less\s+than|lesser\s+than|lower\s+than|cheaper\s+than|within|"
+    r"up\s?to|at\s+most|max(?:imum)?|no\s+more\s+than|not\s+more\s+than|<=?"
+)
+_GTE_WORDS = (
+    r"over|above|more\s+than|greater\s+than|higher\s+than|at\s+least|"
+    r"min(?:imum)?|starting\s+(?:at|from)|>=?"
+)
+
+# "under ₹5000" and "₹5000 or less" are the same constraint
+_COMPARATORS: list[tuple[str, str]] = [
+    (rf"\b(?:{_LTE_WORDS})\s*{_AMOUNT}", "lte"),
+    (rf"\b(?:{_GTE_WORDS})\s*{_AMOUNT}", "gte"),
+    (rf"{_AMOUNT}\s*(?:or\s+(?:less|lower|below)|and\s+under)\b", "lte"),
+    (rf"{_AMOUNT}\s*(?:or\s+(?:more|higher|above)|and\s+(?:over|above))\b", "gte"),
+]
+
+# Which column an amount refers to, looked up in the text around the match
+_FIELD_KEYWORDS: list[tuple[str, str]] = [
+    (r"joining\s+fee|join\s+fee|membership\s+fee|first\s+year\s+fee", "joining_fee"),
+    (r"annual\s+fee|yearly\s+fee|renewal\s+fee", "annual_fee"),
+    (r"\bapr\b|interest\s+rate", "regular_apr_low"),
+    (r"bonus|welcome\s+(?:offer|benefit)", "signup_bonus_value_usd"),
+    (r"foreign\s+transaction|forex\s+markup|markup\s+fee", "foreign_transaction_fee"),
+    (r"\bfee\b|\bcost\b|\bcharge", "annual_fee"),
+]
+
+_FIELD_WINDOW = 45  # characters either side of an amount to search for a keyword
 
 
 # ---------------------------------------------------------------------------
 # Local rule-based intent classifier (no LLM, no API call)
 # ---------------------------------------------------------------------------
 
-# Patterns that signal a numeric/boolean SQL constraint
 _SQL_PATTERNS = [
-    r'\b(under|below|less\s+than|at\s+most|max(?:imum)?|no\s+more\s+than)\s*\$?\d+',
-    r'\b(over|above|more\s+than|at\s+least|min(?:imum)?)\s*\$?\d+',
-    r'\$\s*\d+',                           # any dollar amount
-    r'\b\d+(\.\d+)?\s*%',                  # any percentage
-    r'\bno\s+annual\s+fee\b',
-    r'\bno\s+foreign\s+transaction\b',
-    r'\bfree\s+card\b',
-    r'\blounge\s+access\b',                # boolean flag in DB
-    r'\bapr\b',
-    r'\bannual\s+fee\b',
-    r'\binterest\s+rate\b',
+    rf"\b(?:{_LTE_WORDS})\s*{_AMOUNT}",
+    rf"\b(?:{_GTE_WORDS})\s*{_AMOUNT}",
+    r"(?:₹|rs\.?|\$)\s*\d",                # any explicit currency amount
+    r"\b\d+(?:\.\d+)?\s*%",                # any percentage
+    r"\b(?:no|zero|nil)\s+(?:annual|joining|membership)\s+fee\b",
+    r"\bno\s+foreign\s+transaction\b",
+    r"\bfree\s+card\b|\blifetime\s+free\b|\bltf\b",
+    r"\blounge\s+access\b",
+    r"\bapr\b",
+    r"\bannual\s+fee\b|\bjoining\s+fee\b",
+    r"\binterest\s+rate\b",
+    r"\bfuel\s+surcharge\s+waiver\b",
 ]
 
-# Patterns that signal a semantic/qualitative query
 _VECTOR_PATTERNS = [
-    r'\bbest\s+for\b',
-    r'\bgood\s+for\b',
-    r'\bideal\s+for\b',
-    r'\brecommend\b',
-    r'\bsuggest\b',
-    r'\bluxury\b',
-    r'\bpremium\b',
-    r'\bperks?\b',
-    r'\blifestyle\b',
-    r'\btravel(l?er|ling)?\b',
-    r'\bdining\b',
-    r'\brestaurant\b',
-    r'\bgroceries?\b',
-    r'\bgas\s+station\b',
-    r'\bcashback\b',
-    r'\breward(s|ing)?\b',
-    r'\bpoints?\b',
-    r'\bmiles?\b',
-    r'\bbusiness\b',
-    r'\bstudent\b',
-    r'\bcompare\b',
+    r"\bbest\s+for\b", r"\bgood\s+for\b", r"\bideal\s+for\b",
+    r"\brecommend\b", r"\bsuggest\b", r"\bwhich\s+card\b",
+    r"\bluxury\b", r"\bpremium\b", r"\bperks?\b", r"\blifestyle\b",
+    r"\btravel(l?er|ling)?\b", r"\bdining\b", r"\brestaurant\b",
+    r"\bgroceries?\b", r"\bgas\s+station\b", r"\bcashback\b",
+    r"\breward(s|ing)?\b", r"\bpoints?\b", r"\bmiles?\b",
+    r"\bbusiness\b", r"\bstudent\b", r"\bcompare\b", r"\bvs\.?\b",
 ]
 
-# Numeric extraction: "under $100" → lte.100, "over $500" → gte.500
-_NUMERIC_EXTRACTORS = [
-    # annual fee
-    (r'(?:annual\s+fee|fee)\s*(?:under|below|less\s+than|<)\s*\$?(\d+(?:\.\d+)?)', 'annual_fee', 'lte'),
-    (r'(?:annual\s+fee|fee)\s*(?:over|above|more\s+than|>)\s*\$?(\d+(?:\.\d+)?)',  'annual_fee', 'gte'),
-    (r'no\s+annual\s+fee',                                                           'annual_fee', 'eq0'),
-    # APR
-    (r'apr\s*(?:under|below|less\s+than|<)\s*(\d+(?:\.\d+)?)\s*%?',               'regular_apr_low', 'lte'),
-    (r'apr\s*(?:over|above|more\s+than|>)\s*(\d+(?:\.\d+)?)\s*%?',                'regular_apr_low', 'gte'),
-    # signup bonus value
-    (r'(?:bonus|signup\s+bonus)\s*(?:over|above|more\s+than|>|worth\s+more\s+than)\s*\$?(\d+)', 'signup_bonus_value_usd', 'gte'),
-    (r'(?:bonus|signup\s+bonus)\s*(?:under|below|less\s+than|<)\s*\$?(\d+)',       'signup_bonus_value_usd', 'lte'),
-    # lounge
-    (r'lounge\s+access',                                                             'lounge_access', 'eq_true'),
-    # no foreign transaction fee
-    (r'no\s+foreign\s+transaction',                                                  'foreign_transaction_fee', 'eq0'),
+# Does this message have anything to do with credit cards at all? Used to keep
+# "hi", "thanks" and pronoun-only follow-ups from firing a paid web search.
+_CARD_DOMAIN_PATTERNS = [
+    r"\bcards?\b", r"\bcredit\b", r"\bdebit\b", r"\bvisa\b", r"\bmastercard\b",
+    r"\brupay\b", r"\bamex\b", r"\bdiners\b", r"\bissuer\b", r"\bbank\b",
+    r"\bfees?\b", r"\bapr\b", r"\binterest\b", r"\breward", r"\bcashback\b",
+    r"\bcash\s*back\b", r"\bpoints?\b", r"\bmiles?\b", r"\blounge\b",
+    r"\bbonus\b", r"\bwelcome\s+offer\b", r"\bmilestone\b", r"\bltf\b",
+    r"\bannual\b", r"\bjoining\b", r"\bemi\b", r"\bforex\b", r"\bsurcharge\b",
+    r"\btravel\b", r"\bdining\b", r"\bfuel\b", r"\bpetrol\b", r"\bgroceries\b",
+    r"\bshopping\b", r"\bspend", r"\bcredit\s+limit\b", r"\bcredit\s+score\b",
+    r"\brecommend\b", r"\bsuggest\b", r"\bcompare\b", r"\bbest\b",
+    r"\bhdfc\b", r"\bicici\b", r"\bsbi\b", r"\baxis\b", r"\bkotak\b",
+    r"\bindusind\b", r"\bidfc\b", r"\brbl\b", r"\bchase\b", r"\bciti\b",
+    r"\bcapital\s+one\b", r"\bdiscover\b", r"\bwells\s+fargo\b",
 ]
 
-
-# ---------------------------------------------------------------------------
-# Phase 3: region + card-type detection (still pure regex, zero API calls)
-# ---------------------------------------------------------------------------
+_CHITCHAT_ONLY = re.compile(
+    r"^\W*(hi|hey|hello|yo|thanks?|thank\s+you|ty|ok(?:ay)?|cool|nice|great|"
+    r"got\s+it|sure|yes|yeah|no|nope|bye|goodbye|good\s+(?:morning|evening))\W*$",
+    re.IGNORECASE,
+)
 
 _INDIA_PATTERNS = [
-    r'\bindia\b', r'\bindian\b', r'\binr\b', r'\brupees?\b', r'₹',
+    r'\bindia\b', r'\bindian\b', r'\binr\b', r'\brupees?\b', r'₹', r'\brs\.?\b',
     r'\bhdfc\b', r'\bicici\b', r'\bsbi\b', r'\baxis\b', r'\bkotak\b',
     r'\byes\s+bank\b', r'\bindusind\b', r'\bau\s+bank\b', r'\brupay\b',
+    r'\bidfc\b', r'\brbl\b', r'\bbob\b', r'\bbank\s+of\s+baroda\b',
     r'\bamex\s+india\b', r'\bciti\s+india\b',
-    r'\bregalia\b', r'\bmagnus\b', r'\batlas\b', r'\bmillenia\b',
+    r'\bregalia\b', r'\bmagnus\b', r'\batlas\b', r'\bmillenia\b', r'\binfinia\b',
     r'\bsapphiro\b', r'\brubyx\b', r'\bsimplyclick\b', r'\bmoneyback\b',
-    r'\breward\s+points?\b',   # Indian cards use "reward points" not "miles"
-    r'\bfuel\s+surcharge\b', r'\bpetrol\b',
+    r'\bemeralde\b', r'\bcoral\b', r'\bswiggy\b', r'\bzomato\b',
+    r'\breward\s+points?\b',
+    r'\bfuel\s+surcharge\b', r'\bpetrol\b', r'\bdiesel\b',
     r'\blounge.*india\b', r'\bdomestic\s+lounge\b',
     r'\bmilestone\b', r'\bjoin(?:ing)?\s+fee\b',
-    r'\bltf\b', r'\blifetime\s+free\b',
+    r'\bltf\b', r'\blifetime\s+free\b', r'\blakh\b', r'\bcrore\b',
 ]
 
 _US_PATTERNS = [
     r'\busa?\b', r'\bunited\s+states\b', r'\bamerican?\b',
     r'\bchase\b', r'\bamex\b', r'\bamerican\s+express\b',
     r'\bciti(?:bank)?\b', r'\bcapital\s+one\b',
-    r'\bwells\s+fargo\b', r'\bdiscover\b',
+    r'\bwells\s+fargo\b', r'\bdiscover\b', r'\bbilt\b', r'\bsofi\b',
     r'\bsapphire\b', r'\bfreedom\b', r'\bventure\b', r'\bautograph\b',
-    r'\bcash\s*back\b', r'\bmiles\b',
-    r'\bpriority\s+pass\b', r'\bapr\b',
+    r'\bquicksilver\b', r'\bplatinum\s+card\b',
+    r'\bcash\s*back\b', r'\bmiles\b', r'\bdollars?\b', r'\$',
+    r'\bpriority\s+pass\b', r'\bapr\b', r'\bfico\b',
 ]
 
+# Ordered most-specific first, but selection is by match count so a query
+# mentioning both "lifetime free" and "travel" resolves on evidence rather
+# than on whichever pattern happens to sit higher in the list.
 _CARD_TYPE_PATTERNS: list[tuple[str, list[str]]] = [
-    ('travel',    [r'\btravel(l?er|ling)?\b', r'\bairlines?\b', r'\bflights?\b',
-                   r'\bairports?\b', r'\bmiles\b', r'\bhotels?\b']),
-    ('lounge',    [r'\blounges?\b', r'\bpriority\s+pass\b']),
-    ('fuel',      [r'\bfuel\b', r'\bpetrol\b', r'\bgas\s+station\b', r'\bdiesel\b',
-                   r'\bfuel\s+surcharge\b']),
-    ('dining',    [r'\bdining\b', r'\brestaurants?\b', r'\bfood\b', r'\bzomato\b', r'\bswiggy\b']),
-    ('cashback',  [r'\bcash\s*back\b', r'\bcashback\b', r'\bflat\s+rate\b']),
     ('no_fee',    [r'\bno\s+annual\s+fee\b', r'\bzero\s+annual\s+fee\b', r'\bltf\b',
-                   r'\blifetime\s+free\b', r'\bfree\s+card\b']),
-    ('business',  [r'\bbusiness\b', r'\bcorporate\b']),
-    ('lifestyle', [r'\blifestyle\b', r'\bshopping\b', r'\bmovies?\b', r'\bgroceries\b']),
+                   r'\blifetime\s+free\b', r'\bfree\s+card\b', r'\bno\s+joining\s+fee\b']),
+    ('lounge',    [r'\blounges?\b', r'\bpriority\s+pass\b', r'\bairport\s+lounge\b']),
+    ('fuel',      [r'\bfuel\b', r'\bpetrol\b', r'\bdiesel\b', r'\bgas\s+station\b',
+                   r'\bfuel\s+surcharge\b', r'\bbpcl\b', r'\bindianoil\b', r'\bhpcl\b']),
+    ('dining',    [r'\bdining\b', r'\brestaurants?\b', r'\bfood\b', r'\bzomato\b',
+                   r'\bswiggy\b', r'\beating\s+out\b']),
+    ('travel',    [r'\btravel(l?er|ling)?\b', r'\bairlines?\b', r'\bflights?\b',
+                   r'\bairports?\b', r'\bmiles\b', r'\bhotels?\b', r'\bvacation\b']),
+    ('cashback',  [r'\bcash\s*back\b', r'\bcashback\b', r'\bflat\s+rate\b']),
+    ('business',  [r'\bbusiness\b', r'\bcorporate\b', r'\bself\s+employed\b']),
+    ('lifestyle', [r'\blifestyle\b', r'\bshopping\b', r'\bmovies?\b', r'\bgroceries\b',
+                   r'\bonline\s+shopping\b', r'\becommerce\b']),
 ]
+
+# card_type → (column, descending) used to rank SQL results
+_CARD_TYPE_ORDERING: dict[str, tuple[str, bool]] = {
+    'travel':    ('travel_multiplier', True),
+    'dining':    ('dining_multiplier', True),
+    'fuel':      ('fuel_multiplier', True),
+    'cashback':  ('other_multiplier', True),
+    'lifestyle': ('online_shopping_mult', True),
+    'lounge':    ('domestic_lounge_access', True),
+    'no_fee':    ('annual_fee', False),
+}
+
+_CHEAP_PATTERNS = re.compile(
+    r"\bcheap(?:est)?\b|\blowest\s+(?:annual\s+)?fee\b|\bmost\s+affordable\b|"
+    r"\bbudget\b|\bleast\s+expensive\b|\bno\s+annual\s+fee\b|\bltf\b",
+    re.IGNORECASE,
+)
+_BIG_BONUS_PATTERNS = re.compile(
+    r"\b(?:best|biggest|highest|largest|max(?:imum)?)\s+(?:signup\s+|welcome\s+)?bonus\b",
+    re.IGNORECASE,
+)
+_LOW_APR_PATTERNS = re.compile(r"\blow(?:est)?\s+(?:apr|interest)\b", re.IGNORECASE)
+
+
+# ---------------------------------------------------------------------------
+# Detection helpers
+# ---------------------------------------------------------------------------
+
+def _scale(raw_number: str, suffix: str | None) -> float:
+    value = float(raw_number.replace(",", ""))
+    return value * _SCALE_FACTORS.get((suffix or "").lower(), 1.0)
 
 
 def detect_region(message: str) -> Region:
@@ -133,43 +207,113 @@ def detect_region(message: str) -> Region:
     msg = message.lower()
     india_hits = sum(1 for p in _INDIA_PATTERNS if re.search(p, msg, re.IGNORECASE))
     us_hits = sum(1 for p in _US_PATTERNS if re.search(p, msg, re.IGNORECASE))
-    if india_hits > us_hits:
-        return Region.IN
-    return Region.US
+    return Region.IN if india_hits > us_hits else Region.US
 
 
 def detect_card_type(message: str) -> str | None:
-    """Returns 'travel'|'lounge'|'fuel'|'dining'|'cashback'|'no_fee'|'business'|'lifestyle'|None."""
+    """
+    Returns the best-supported card category, or None.
+
+    Scored by how many patterns match rather than first-match-wins, so
+    "no annual fee travel card" no longer silently resolves to 'travel'
+    just because travel sat earlier in the list.
+    """
     msg = message.lower()
-    for card_type, patterns in _CARD_TYPE_PATTERNS:
-        if any(re.search(p, msg, re.IGNORECASE) for p in patterns):
-            return card_type
-    return None
+    best: tuple[int, int, str] | None = None  # (hits, -index, card_type)
+
+    for index, (card_type, patterns) in enumerate(_CARD_TYPE_PATTERNS):
+        hits = sum(1 for p in patterns if re.search(p, msg, re.IGNORECASE))
+        if hits and (best is None or (hits, -index) > (best[0], best[1])):
+            best = (hits, -index, card_type)
+
+    return best[2] if best else None
+
+
+def is_card_query(message: str) -> bool:
+    """
+    True when the message is actually asking about cards.
+
+    The web search agent is expensive (3 Tavily calls + an extraction) and used
+    to fire on "hi" and on every pronoun-only follow-up. Those are answered
+    from what's already in the database.
+    """
+    text = message.strip()
+    if not text or _CHITCHAT_ONLY.match(text):
+        return False
+    return any(re.search(p, text, re.IGNORECASE) for p in _CARD_DOMAIN_PATTERNS)
+
+
+def _field_for_amount(message: str, start: int, end: int) -> str:
+    """Pick the column an amount constrains, from the words surrounding it."""
+    window = message[max(0, start - _FIELD_WINDOW) : end + _FIELD_WINDOW].lower()
+    for pattern, column in _FIELD_KEYWORDS:
+        if re.search(pattern, window):
+            return column
+    # A bare amount in a credit-card question is virtually always the fee
+    return "annual_fee"
 
 
 def _build_sql_filter(message: str) -> str | None:
     """Extract PostgREST filter conditions from the message text."""
     msg = message.lower()
     conditions: list[str] = []
+    seen_columns: set[str] = set()
 
-    for pattern, column, op in _NUMERIC_EXTRACTORS:
-        match = re.search(pattern, msg, re.IGNORECASE)
-        if match:
-            if op == 'eq0':
-                conditions.append(f'{column}.eq.0')
-            elif op == 'eq_true':
-                conditions.append(f'{column}.eq.true')
-            else:
-                value = match.group(1)
-                conditions.append(f'{column}.{op}.{value}')
+    def add(condition: str, column: str) -> None:
+        if column not in seen_columns:
+            seen_columns.add(column)
+            conditions.append(condition)
 
-    return ','.join(conditions) if conditions else None
+    # Boolean / zero-valued flags
+    if re.search(r"\b(?:no|zero|nil|without)\s+annual\s+fee\b|\blifetime\s+free\b|\bltf\b", msg):
+        add("annual_fee.eq.0", "annual_fee")
+    if re.search(r"\b(?:no|zero|nil|without)\s+(?:joining|membership)\s+fee\b", msg):
+        add("joining_fee.eq.0", "joining_fee")
+    if re.search(r"\b(?:no|zero|without)\s+foreign\s+transaction", msg):
+        add("foreign_transaction_fee.eq.0", "foreign_transaction_fee")
+    if re.search(r"\blounge\s+access\b|\bairport\s+lounge\b", msg):
+        add("lounge_access.eq.true", "lounge_access")
+    if re.search(r"\bfuel\s+surcharge\s+waiver\b", msg):
+        add("fuel_surcharge_waiver.eq.true", "fuel_surcharge_waiver")
+
+    # Numeric comparisons, in either word order
+    for pattern, op in _COMPARATORS:
+        for match in re.finditer(pattern, msg, re.IGNORECASE):
+            column = _field_for_amount(msg, match.start(), match.end())
+            try:
+                value = _scale(match.group(1), match.group(2))
+            except (TypeError, ValueError):
+                continue
+            # A percentage-valued column can't take a rupee-scale number
+            if column in ("regular_apr_low", "foreign_transaction_fee") and value > 100:
+                continue
+            add(f"{column}.{op}.{value:g}", column)
+
+    return ",".join(conditions) if conditions else None
+
+
+def _pick_ordering(message: str, card_type: str | None) -> tuple[str | None, bool]:
+    """
+    Choose an ORDER BY for the SQL branch.
+
+    Unordered results made "the cheapest card under ₹5000" a coin flip among
+    whichever five rows Postgres returned first.
+    """
+    if _LOW_APR_PATTERNS.search(message):
+        return "regular_apr_low", False
+    if _BIG_BONUS_PATTERNS.search(message):
+        return "signup_bonus_value_usd", True
+    if _CHEAP_PATTERNS.search(message):
+        return "annual_fee", False
+    if card_type and card_type in _CARD_TYPE_ORDERING:
+        return _CARD_TYPE_ORDERING[card_type]
+    # Deterministic default: freshest data first
+    return "data_fetched_at", True
 
 
 def classify_intent(user_message: str, region_override: str | None = None) -> RouterDecision:
     """
     Pure local classifier — no network calls, no quota usage.
-    Returns a RouterDecision in under 1ms.
 
     region_override: 'US' | 'IN' from the UI selector takes precedence;
     'BOTH' or None falls back to regex detection on the message.
@@ -180,36 +324,43 @@ def classify_intent(user_message: str, region_override: str | None = None) -> Ro
     has_semantic = any(re.search(p, msg, re.IGNORECASE) for p in _VECTOR_PATTERNS)
 
     if has_numeric and has_semantic:
-        mode = 'hybrid'
+        mode = "hybrid"
     elif has_numeric:
-        mode = 'sql'
+        mode = "sql"
+    elif has_semantic:
+        mode = "vector"
     else:
-        # Default to hybrid so we always get both SQL + vector results.
-        # Pure-vector only when there are zero numeric signals.
-        mode = 'hybrid' if not has_semantic else 'vector'
+        mode = "hybrid"  # ambiguous — cast the widest net
 
-    sql_filter = _build_sql_filter(user_message) if mode in ('sql', 'hybrid') else None
-    semantic_query = user_message if mode in ('vector', 'hybrid') else None
+    sql_filter = _build_sql_filter(user_message) if mode in ("sql", "hybrid") else None
+    semantic_query = user_message if mode in ("vector", "hybrid") else None
 
     if region_override in (Region.US.value, Region.IN.value):
         region = Region(region_override)
     else:
         region = detect_region(user_message)
+
     card_type = detect_card_type(user_message)
+    order_by, order_desc = _pick_ordering(user_message, card_type)
 
-    log.info(
-        "Local router: mode=%s | region=%s | card_type=%s | sql_filter=%s",
-        mode, region.value, card_type, sql_filter,
-    )
-
-    return RouterDecision(
+    decision = RouterDecision(
         mode=mode,
         sql_filter=sql_filter,
         semantic_query=semantic_query,
         raw_intent=user_message,
         region=region,
         card_type=card_type,
+        order_by=order_by,
+        order_desc=order_desc,
+        is_card_query=is_card_query(user_message),
     )
+
+    log.info(
+        "Local router: mode=%s | region=%s | card_type=%s | order=%s%s | card_query=%s | filter=%s",
+        mode, region.value, card_type, order_by, " desc" if order_desc else "",
+        decision.is_card_query, sql_filter,
+    )
+    return decision
 
 
 # ---------------------------------------------------------------------------
@@ -220,49 +371,65 @@ async def retrieve(
     user_message: str,
     top_k: int = 5,
     region_override: str | None = None,
+    decision: RouterDecision | None = None,
 ) -> dict[str, Any]:
     """
-    Classify intent locally, run retrieval path(s), return unified context dict.
-    When the region is known (not 'BOTH'), SQL results are filtered to that
-    region and vector results from the matching region are preferred.
+    Run the retrieval path(s) for a query and return a unified context dict.
+
+    Region handling has two levels:
+      - **locked** (the UI picked US or IN): SQL is hard-filtered to that region.
+      - **preferred** (auto-detected or 'BOTH'): the vector search biases toward
+        the region but falls back to cross-region hits rather than returning
+        nothing. Auto-detection is a guess, and a wrong guess used to hard-filter
+        every result away.
     """
-    decision = classify_intent(user_message, region_override=region_override)
-    region_locked = region_override != 'BOTH'
+    decision = decision or classify_intent(user_message, region_override=region_override)
+    region_locked = region_override in (Region.US.value, Region.IN.value)
+    region_value = decision.region.value
 
     sql_results: list[dict[str, Any]] = []
     vector_results: list[dict[str, Any]] = []
 
-    # SQL branch
-    if decision.mode in ('sql', 'hybrid') and decision.sql_filter:
-        sql_filter = decision.sql_filter
+    # SQL branch — runs whenever we have any structured constraint at all,
+    # including a bare region lock, so ordering can surface the top cards.
+    if decision.mode in ("sql", "hybrid"):
+        conditions = [c for c in (decision.sql_filter,) if c]
         if region_locked:
-            sql_filter = f"{sql_filter},region.eq.{decision.region.value}"
-        try:
-            sql_results = db.query_cards_by_filter(sql_filter, limit=top_k)
-        except Exception as exc:  # noqa: BLE001
-            log.error("SQL retrieval failed: %s", exc)
+            conditions.append(f"region.eq.{region_value}")
+        if conditions:
+            try:
+                sql_results = await _to_thread(
+                    db.query_cards_by_filter,
+                    ",".join(conditions),
+                    limit=top_k,
+                    order_by=decision.order_by,
+                    order_desc=decision.order_desc,
+                )
+            except Exception as exc:  # noqa: BLE001
+                log.error("SQL retrieval failed: %s", exc)
 
-    # Vector branch — also runs for hybrid and pure vector
-    if decision.mode in ('vector', 'hybrid'):
-        semantic_q = decision.semantic_query or user_message
+    # Vector branch
+    if decision.mode in ("vector", "hybrid"):
         try:
-            # Over-fetch so region filtering still leaves enough candidates
-            raw = vector_store.search(semantic_q, top_k=top_k * 3 if region_locked else top_k)
-            if region_locked:
-                matching = [c for c in raw if c.get("region", "US") == decision.region.value]
-                vector_results = (matching or raw)[:top_k]
-            else:
-                vector_results = raw[:top_k]
+            vector_results = await _to_thread(
+                vector_store.search,
+                decision.semantic_query or user_message,
+                top_k=top_k,
+                region=region_value,
+            )
         except FileNotFoundError:
-            log.warning("FAISS index not found — vector results unavailable")
+            log.warning("No vector store on disk — semantic results unavailable")
         except Exception as exc:  # noqa: BLE001
             log.error("Vector retrieval failed: %s", exc)
 
-    # If SQL mode produced no results (filter too strict), fall back to vector
-    if decision.mode == 'sql' and not sql_results:
-        log.info("SQL returned 0 results — falling back to vector search")
+    # A filter that's too strict returns nothing; fall back to semantic search
+    # (still region-preferring) rather than answering from an empty context.
+    if not sql_results and not vector_results:
+        log.info("Both branches empty — falling back to unfiltered vector search")
         try:
-            vector_results = vector_store.search(user_message, top_k=top_k)
+            vector_results = await _to_thread(
+                vector_store.search, user_message, top_k=top_k, region=region_value
+            )
         except Exception:  # noqa: BLE001
             pass
 
@@ -273,63 +440,161 @@ async def retrieve(
     }
 
 
+async def _to_thread(func, *args, **kwargs):
+    """Run a blocking Supabase/FAISS call off the event loop."""
+    return await asyncio.to_thread(functools.partial(func, *args, **kwargs))
+
+
 # ---------------------------------------------------------------------------
 # Context formatting
 # ---------------------------------------------------------------------------
 
+CONTEXT_PREAMBLE = (
+    "Each card below lists only the facts we hold. A field that is absent was "
+    "NOT disclosed by the source — treat it as unknown and say so rather than "
+    "assuming a value. In particular, a card with no 'Annual Fee' line is NOT "
+    "a no-annual-fee card.\n"
+)
+
+
+def _symbol(card: dict[str, Any]) -> str:
+    return "₹" if (card.get("currency") == "INR" or card.get("region") == "IN") else "$"
+
+
+def _money(card: dict[str, Any], value: Any) -> str | None:
+    """Format a monetary amount with the card's own currency symbol."""
+    if value is None:
+        return None
+    try:
+        amount = float(value)
+    except (TypeError, ValueError):
+        return None
+    return f"{_symbol(card)}{amount:,.0f}" if amount == int(amount) else f"{_symbol(card)}{amount:,.2f}"
+
+
+def _visits(value: Any, unit: str) -> str | None:
+    if value is None:
+        return None
+    try:
+        count = int(value)
+    except (TypeError, ValueError):
+        return None
+    return f"unlimited per {unit}" if count == UNLIMITED else f"{count} per {unit}"
+
+
+def _format_card(card: dict[str, Any], label: str) -> str:
+    """
+    Render one card as prompt context.
+
+    Only known facts are emitted. The old formatter printed every field
+    unconditionally, so Indian cards (which have no APR in the data) always
+    showed "APR: 0–0%" and the model duly reported 0% interest, and INR
+    amounts were printed with a "$" sign.
+    """
+    region = card.get("region") or "US"
+    lines: list[str] = [
+        f"[{label}] {card.get('name', 'Unknown')} — {card.get('issuer', 'Unknown issuer')} "
+        f"({'India' if region == 'IN' else 'US'}, {card.get('currency') or 'USD'})"
+    ]
+    facts: list[str] = []
+
+    annual_fee = _money(card, card.get("annual_fee"))
+    if annual_fee is not None:
+        is_free = float(card["annual_fee"]) == 0
+        facts.append("Annual Fee: none (lifetime free)" if is_free else f"Annual Fee: {annual_fee}")
+
+    joining_fee = _money(card, card.get("joining_fee"))
+    if joining_fee is not None and region == "IN":
+        facts.append(f"Joining Fee: {joining_fee}")
+
+    apr_low, apr_high = card.get("regular_apr_low"), card.get("regular_apr_high")
+    if apr_low is not None and float(apr_low) > 0:
+        if apr_high is not None and float(apr_high) > float(apr_low):
+            facts.append(f"APR: {float(apr_low):g}–{float(apr_high):g}%")
+        else:
+            facts.append(f"APR: {float(apr_low):g}%")
+
+    fx = card.get("foreign_transaction_fee")
+    if fx is not None:
+        facts.append("No foreign transaction fee" if float(fx) == 0
+                     else f"Foreign transaction fee: {float(fx):g}%")
+
+    if card.get("reward_type"):
+        facts.append(f"Rewards in: {card['reward_type']}")
+    if card.get("reward_rate_description"):
+        facts.append(f"Reward rate: {card['reward_rate_description']}")
+
+    if card.get("signup_bonus"):
+        bonus_value = _money(card, card.get("signup_bonus_value_local"))
+        if bonus_value is None and card.get("signup_bonus_value_usd") is not None:
+            bonus_value = f"${float(card['signup_bonus_value_usd']):,.0f}"
+        suffix = f" (≈{bonus_value} value)" if bonus_value else ""
+        facts.append(f"Welcome bonus: {card['signup_bonus']}{suffix}")
+
+    multipliers = [
+        (label_, card.get(column))
+        for column, label_ in (
+            ("travel_multiplier", "travel"), ("dining_multiplier", "dining"),
+            ("groceries_multiplier", "groceries"), ("gas_multiplier", "fuel/gas"),
+            ("online_shopping_mult", "online"), ("fuel_multiplier", "fuel"),
+            ("utilities_multiplier", "utilities"),
+        )
+    ]
+    earn = [f"{float(v):g}x {name}" for name, v in multipliers if v is not None and float(v) > 1]
+    if earn:
+        facts.append("Accelerated earning: " + ", ".join(dict.fromkeys(earn)))
+
+    domestic = _visits(card.get("domestic_lounge_access"), "quarter")
+    international = _visits(card.get("international_lounge_access"), "year")
+    if domestic or international:
+        detail = ", ".join(
+            part for part in (
+                f"domestic {domestic}" if domestic else None,
+                f"international {international}" if international else None,
+            ) if part
+        )
+        facts.append(f"Lounge access: {detail}")
+    elif card.get("lounge_access"):
+        facts.append("Lounge access: yes (visit count not disclosed)")
+
+    if card.get("fuel_surcharge_waiver"):
+        facts.append("Fuel surcharge waiver: yes")
+    if card.get("milestone_benefits"):
+        facts.append(f"Milestones: {card['milestone_benefits']}")
+    if card.get("credit_score_required"):
+        facts.append(f"Credit profile: {card['credit_score_required']}")
+
+    for fact in facts:
+        lines.append(f"  • {fact}")
+    if card.get("description"):
+        lines.append(f"  Summary: {card['description']}")
+    if card.get("source_url"):
+        lines.append(f"  Source: {card['source_url']}")
+
+    return "\n".join(lines)
+
+
 def format_context_for_prompt(retrieval: dict[str, Any]) -> str:
     """Merge SQL and vector results into a deduplicated context block."""
-    seen: set[str] = set()
-    lines: list[str] = []
+    seen: set[tuple[str, str]] = set()
+    blocks: list[str] = []
 
-    def _format_card(card: dict[str, Any], label: str) -> str:
-        region = card.get('region', 'US') or 'US'
-        symbol = '₹' if card.get('currency') == 'INR' or region == 'IN' else '$'
-        base = (
-            f"[{label}] {card.get('name', 'Unknown')} ({card.get('issuer', '')}) — Region: {region}\n"
-            f"  Annual Fee: {symbol}{card.get('annual_fee', '?')} | "
-            f"APR: {card.get('regular_apr_low', '?')}–{card.get('regular_apr_high', '?')}%\n"
-            f"  Signup Bonus: {card.get('signup_bonus', 'N/A')} "
-            f"(~${card.get('signup_bonus_value_usd', 0)} value)\n"
-            f"  Travel {card.get('travel_multiplier', 1)}x | "
-            f"Dining {card.get('dining_multiplier', 1)}x | "
-            f"Groceries {card.get('groceries_multiplier', 1)}x\n"
-            f"  Lounge Access: {'Yes' if card.get('lounge_access') else 'No'} | "
-            f"Foreign Fee: {card.get('foreign_transaction_fee', 0)}%\n"
+    for label, key in (("DB match", "sql_results"), ("Semantic match", "vector_results")):
+        for card in retrieval.get(key, []):
+            identity = (
+                str(card.get("name", "")).strip().lower(),
+                str(card.get("issuer", "")).strip().lower(),
+            )
+            if identity in seen:
+                continue
+            seen.add(identity)
+            blocks.append(_format_card(card, label))
+
+    if not blocks:
+        return (
+            "No matching credit cards were found in the database. Tell the user "
+            "plainly that you have no data for this query and ask them to narrow "
+            "it down (region, budget, or spending category). Do not invent cards."
         )
-        # India-specific facts (only render when present)
-        india_bits: list[str] = []
-        if card.get('joining_fee'):
-            india_bits.append(f"Joining Fee: {symbol}{card['joining_fee']}")
-        if card.get('reward_type'):
-            india_bits.append(f"Reward Type: {card['reward_type']}")
-        if card.get('reward_rate_description'):
-            india_bits.append(f"Reward Rate: {card['reward_rate_description']}")
-        if card.get('fuel_surcharge_waiver'):
-            india_bits.append("Fuel Surcharge Waiver: Yes")
-        if card.get('domestic_lounge_access') is not None:
-            india_bits.append(f"Domestic Lounge: {card['domestic_lounge_access']}/quarter")
-        if card.get('international_lounge_access') is not None:
-            india_bits.append(f"Intl Lounge: {card['international_lounge_access']}/year")
-        if card.get('milestone_benefits'):
-            india_bits.append(f"Milestones: {card['milestone_benefits']}")
-        if india_bits:
-            base += "  " + " | ".join(india_bits) + "\n"
-        return base + f"  Description: {card.get('description', '')}"
 
-    for card in retrieval.get("sql_results", []):
-        key = card.get("name", "")
-        if key not in seen:
-            seen.add(key)
-            lines.append(_format_card(card, "DB"))
-
-    for card in retrieval.get("vector_results", []):
-        key = card.get("name", "")
-        if key not in seen:
-            seen.add(key)
-            lines.append(_format_card(card, "Semantic"))
-
-    if not lines:
-        return "No relevant credit card data found in the database."
-
-    return "\n\n".join(lines)
+    return CONTEXT_PREAMBLE + "\n" + "\n\n".join(blocks)
