@@ -24,7 +24,12 @@ services:
         sync: false
       - key: ADMIN_API_KEY
         generateValue: true
+      # Must be your deployed frontend origin(s), comma-separated, e.g.
+      # https://cardai.vercel.app — Render prompts for this at deploy time.
+      # Shipping a localhost default here CORS-blocked the real frontend.
       - key: ALLOWED_ORIGINS
-        value: http://localhost:5173   # append your frontend URL after deploying it
+        sync: false
       - key: CARD_CACHE_TTL_HOURS
         value: "24"
+      - key: SEARCH_AGENT_TIMEOUT
+        value: "45"

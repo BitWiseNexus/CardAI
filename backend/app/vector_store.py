@@ -153,8 +153,10 @@ def card_embed_text(card: dict[str, Any]) -> str:
         ("international_lounge_access", "international lounge visits"),
     ):
         visits = card.get(key)
-        if visits is not None:
-            parts.append(f"unlimited {label}" if visits == UNLIMITED else f"{visits} {label}")
+        if visits == UNLIMITED:
+            parts.append(f"unlimited {label}")
+        elif visits:  # 0 means "no allowance" — not worth a token
+            parts.append(f"{visits} {label}")
     if card.get("fuel_surcharge_waiver"):
         parts.append("fuel surcharge waiver")
     if card.get("milestone_benefits"):

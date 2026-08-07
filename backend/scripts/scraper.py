@@ -105,11 +105,11 @@ Return ONLY a valid JSON array. Each element must follow this exact schema:
   {{
     "name": "string — full card name",
     "issuer": "string — bank name",
-    "annual_fee": number,
-    "regular_apr_low": number,
-    "regular_apr_high": number,
-    "signup_bonus": "string",
-    "signup_bonus_value_usd": number,
+    "annual_fee": number or null,
+    "regular_apr_low": number or null,
+    "regular_apr_high": number or null,
+    "signup_bonus": "string or null",
+    "signup_bonus_value_usd": number or null,
     "reward_multipliers": {{
       "travel": number,
       "dining": number,
@@ -119,16 +119,19 @@ Return ONLY a valid JSON array. Each element must follow this exact schema:
       "other": number
     }},
     "lounge_access": boolean,
-    "foreign_transaction_fee": number,
-    "credit_score_required": "Excellent | Good | Fair | Poor",
+    "foreign_transaction_fee": number or null,
+    "credit_score_required": "Excellent | Good | Fair | Poor | null",
     "source_url": "{source_url}",
     "description": "string — 2-4 sentence qualitative summary covering perks, ideal user, and differentiators"
   }}
 ]
 
 Rules:
-- If a numeric value is not mentioned, use 0 for fees and 1.0 for reward multipliers.
-- APR ranges like "19.99%–29.99%" → annual_fee_low=19.99, regular_apr_high=29.99.
+- **Use null, never 0, for any figure the page does not state.** A 0 annual fee
+  means the card is genuinely free; writing 0 for an unknown fee is a factual error.
+  Only write 0 when the page explicitly says there is no fee.
+- Reward multipliers default to 1.0 when there is no accelerated category.
+- APR ranges like "19.99%–29.99%" → regular_apr_low=19.99, regular_apr_high=29.99.
 - Do NOT wrap the output in markdown fences or add commentary.
 - If no cards are found, return an empty array [].
 

@@ -105,6 +105,31 @@ def _card_to_row(card: CreditCard) -> dict[str, Any]:
     }
 
 
+_known_columns: set[str] | None = None
+
+
+def known_columns() -> set[str] | None:
+    """
+    Columns that actually exist on credit_cards, discovered once from a sample row.
+
+    Lets the app run against a database where docs/schema.sql hasn't been
+    applied yet: newer fields are dropped from the write instead of failing the
+    whole upsert with "column does not exist". Returns None if it can't tell,
+    in which case we write everything and let the per-row retry sort it out.
+    """
+    global _known_columns
+    if _known_columns is not None:
+        return _known_columns
+    try:
+        response = get_client().table(CARDS_TABLE).select("*").limit(1).execute()
+        if response.data:
+            _known_columns = set(response.data[0].keys())
+            return _known_columns
+    except Exception as exc:  # noqa: BLE001
+        log.debug("Could not introspect columns: %s", exc)
+    return None
+
+
 def upsert_cards(cards: list[CreditCard], chunk_size: int = 25) -> list[dict[str, Any]]:
     """
     Upsert CreditCards into Supabase, conflicting on (name, issuer).
@@ -119,6 +144,18 @@ def upsert_cards(cards: list[CreditCard], chunk_size: int = 25) -> list[dict[str
 
     client = get_client()
     rows = [_card_to_row(c) for c in cards]
+
+    columns = known_columns()
+    if columns:
+        missing = set(rows[0]) - columns
+        if missing:
+            log.warning(
+                "credit_cards is missing %s — dropping from the write. "
+                "Apply docs/schema.sql (python -m scripts.migrate) to store these.",
+                ", ".join(sorted(missing)),
+            )
+            rows = [{k: v for k, v in row.items() if k in columns} for row in rows]
+
     upserted: list[dict[str, Any]] = []
 
     for start in range(0, len(rows), chunk_size):

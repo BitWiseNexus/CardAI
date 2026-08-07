@@ -20,6 +20,9 @@ backend/data/
 # Scraped output files
 scraped_cards.json
 
+# SQL emitted by scripts/migrate.py when it can't reach Postgres directly
+backend/docs/migration_to_run.sql
+
 # Node
 frontend/node_modules/
 frontend/dist/

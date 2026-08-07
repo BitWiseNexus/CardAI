@@ -229,6 +229,17 @@ def detect_card_type(message: str) -> str | None:
     return best[2] if best else None
 
 
+def is_chitchat(message: str) -> bool:
+    """
+    True for greetings and acknowledgements — nothing to retrieve for these.
+
+    Deliberately narrower than `not is_card_query(...)`: a follow-up such as
+    "what about the second one?" also lacks card vocabulary but still needs the
+    card context, so only these bare social turns skip retrieval.
+    """
+    return bool(_CHITCHAT_ONLY.match(message.strip()))
+
+
 def is_card_query(message: str) -> bool:
     """
     True when the message is actually asking about cards.
@@ -461,6 +472,26 @@ def _symbol(card: dict[str, Any]) -> str:
     return "₹" if (card.get("currency") == "INR" or card.get("region") == "IN") else "$"
 
 
+def _text(value: Any) -> str | None:
+    """
+    Read a text column, treating the model's 'no value' spellings as absent.
+
+    Rows written before the missing-data policy literally contain the string
+    "None", which rendered as `Reward rate: None` in the prompt. Pydantic
+    scrubs these on write, but the formatter reads raw DB dicts.
+    """
+    if value is None:
+        return None
+    cleaned = re.sub(r"\s+", " ", str(value)).strip()
+    return None if cleaned.lower() in _MISSING_TEXT else cleaned
+
+
+_MISSING_TEXT = {
+    "", "none", "null", "n/a", "na", "nil", "unknown", "not specified",
+    "not mentioned", "not disclosed", "not available", "-", "--", "tbd", "?",
+}
+
+
 def _money(card: dict[str, Any], value: Any) -> str | None:
     """Format a monetary amount with the card's own currency symbol."""
     if value is None:
@@ -473,13 +504,22 @@ def _money(card: dict[str, Any], value: Any) -> str | None:
 
 
 def _visits(value: Any, unit: str) -> str | None:
+    """
+    Render a lounge-visit allowance, or None when there isn't one.
+
+    Zero is dropped rather than printed: "domestic 0 per quarter" is noise the
+    model repeats verbatim into its answer, and it means "no allowance", which
+    the absence of the line already conveys.
+    """
     if value is None:
         return None
     try:
         count = int(value)
     except (TypeError, ValueError):
         return None
-    return f"unlimited per {unit}" if count == UNLIMITED else f"{count} per {unit}"
+    if count == UNLIMITED:
+        return f"unlimited per {unit}"
+    return f"{count} per {unit}" if count > 0 else None
 
 
 def _format_card(card: dict[str, Any], label: str) -> str:
@@ -519,17 +559,23 @@ def _format_card(card: dict[str, Any], label: str) -> str:
         facts.append("No foreign transaction fee" if float(fx) == 0
                      else f"Foreign transaction fee: {float(fx):g}%")
 
-    if card.get("reward_type"):
-        facts.append(f"Rewards in: {card['reward_type']}")
-    if card.get("reward_rate_description"):
-        facts.append(f"Reward rate: {card['reward_rate_description']}")
+    reward_type = _text(card.get("reward_type"))
+    if reward_type:
+        facts.append(f"Rewards in: {reward_type}")
+    reward_rate = _text(card.get("reward_rate_description"))
+    if reward_rate:
+        facts.append(f"Reward rate: {reward_rate}")
 
-    if card.get("signup_bonus"):
-        bonus_value = _money(card, card.get("signup_bonus_value_local"))
-        if bonus_value is None and card.get("signup_bonus_value_usd") is not None:
-            bonus_value = f"${float(card['signup_bonus_value_usd']):,.0f}"
+    signup_bonus = _text(card.get("signup_bonus"))
+    if signup_bonus:
+        # An INR figure must never be read out of the *_usd column, and a zero
+        # value means "not estimated", not "worth nothing".
+        raw_value = card.get("signup_bonus_value_local")
+        if raw_value in (None, 0) and region != "IN":
+            raw_value = card.get("signup_bonus_value_usd")
+        bonus_value = _money(card, raw_value) if raw_value else None
         suffix = f" (≈{bonus_value} value)" if bonus_value else ""
-        facts.append(f"Welcome bonus: {card['signup_bonus']}{suffix}")
+        facts.append(f"Welcome bonus: {signup_bonus}{suffix}")
 
     multipliers = [
         (label_, card.get(column))
@@ -559,15 +605,18 @@ def _format_card(card: dict[str, Any], label: str) -> str:
 
     if card.get("fuel_surcharge_waiver"):
         facts.append("Fuel surcharge waiver: yes")
-    if card.get("milestone_benefits"):
-        facts.append(f"Milestones: {card['milestone_benefits']}")
-    if card.get("credit_score_required"):
-        facts.append(f"Credit profile: {card['credit_score_required']}")
+    milestones = _text(card.get("milestone_benefits"))
+    if milestones:
+        facts.append(f"Milestones: {milestones}")
+    tier = _text(card.get("credit_score_required"))
+    if tier:
+        facts.append(f"Credit profile: {tier}")
 
     for fact in facts:
         lines.append(f"  • {fact}")
-    if card.get("description"):
-        lines.append(f"  Summary: {card['description']}")
+    summary = _text(card.get("description"))
+    if summary:
+        lines.append(f"  Summary: {summary}")
     if card.get("source_url"):
         lines.append(f"  Source: {card['source_url']}")
 

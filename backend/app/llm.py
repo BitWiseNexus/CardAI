@@ -21,6 +21,7 @@ import logging
 import os
 from typing import AsyncGenerator
 
+import httpx
 from dotenv import load_dotenv
 from openai import AsyncOpenAI
 
@@ -53,6 +54,13 @@ DEFAULT_EXTRACTION_CHAIN = (
     "cerebras:gpt-oss-120b,"
     "gemini:gemini-2.5-flash-lite"
 )
+
+# Without an explicit timeout the OpenAI client waits ~10 minutes by default,
+# so a hung provider stalls the whole request instead of failing over.
+CONNECT_TIMEOUT = float(os.environ.get("LLM_CONNECT_TIMEOUT", "10"))
+STREAM_TIMEOUT = float(os.environ.get("LLM_STREAM_TIMEOUT", "90"))
+COMPLETE_TIMEOUT = float(os.environ.get("LLM_COMPLETE_TIMEOUT", "120"))
+MAX_RETRIES = int(os.environ.get("LLM_MAX_RETRIES", "1"))
 
 
 class LLMUnavailableError(RuntimeError):
@@ -95,10 +103,12 @@ def provider_status() -> dict[str, bool]:
     return {p: bool(os.environ.get(env)) for p, env in PROVIDER_KEY_ENV.items()}
 
 
-def _client_for(provider: str) -> AsyncOpenAI:
+def _client_for(provider: str, timeout: float) -> AsyncOpenAI:
     return AsyncOpenAI(
         api_key=os.environ[PROVIDER_KEY_ENV[provider]],
         base_url=PROVIDER_BASE_URLS[provider],
+        timeout=httpx.Timeout(timeout, connect=CONNECT_TIMEOUT),
+        max_retries=MAX_RETRIES,
     )
 
 
@@ -126,7 +136,7 @@ async def stream_chat(
     errors: list[str] = []
 
     for provider, model in chain:
-        client = _client_for(provider)
+        client = _client_for(provider, STREAM_TIMEOUT)
         started = False
         try:
             stream = await client.chat.completions.create(
@@ -164,9 +174,15 @@ async def complete(
     prompt: str,
     system: str | None = None,
     temperature: float = 0.0,
-    max_tokens: int = 8192,
+    max_tokens: int = 16_000,
 ) -> str:
-    """Single-shot completion with provider failover. Used for structured extraction."""
+    """
+    Single-shot completion with provider failover. Used for structured extraction.
+
+    The default token budget is deliberately generous: a JSON array describing
+    a dozen credit cards does not fit in 8k, and a truncated array used to fail
+    json.loads and discard the entire extraction.
+    """
     chain = available_chain("EXTRACTION_CHAIN", DEFAULT_EXTRACTION_CHAIN)
     if not chain:
         raise LLMUnavailableError("No LLM provider API keys configured")
@@ -178,7 +194,7 @@ async def complete(
 
     errors: list[str] = []
     for provider, model in chain:
-        client = _client_for(provider)
+        client = _client_for(provider, COMPLETE_TIMEOUT)
         try:
             response = await client.chat.completions.create(
                 model=model,

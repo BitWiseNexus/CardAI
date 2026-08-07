@@ -6,6 +6,8 @@ export interface Message {
   content: string
   isStreaming?: boolean
   isError?: boolean
+  /** Set when the stream broke after some text arrived — shown under the answer. */
+  errorNote?: string
 }
 
 export type Region = 'US' | 'IN' | 'BOTH'
@@ -17,32 +19,107 @@ function uid() {
   return Math.random().toString(36).slice(2, 10)
 }
 
-export function useChat(sessionId: string, region: Region = 'US') {
+export function useChat(region: Region = 'US') {
   const [messages, setMessages] = useState<Message[]>([])
   const [isLoading, setIsLoading] = useState(false)
+  /** Pipeline stage from the server ("Checking live card data…"). */
+  const [status, setStatus] = useState<string | null>(null)
+
   const abortRef = useRef<AbortController | null>(null)
+  // sendMessage reads history through a ref so its identity stays stable —
+  // depending on `messages` re-created it on every streamed token, which
+  // re-rendered the whole input tree hundreds of times per answer.
+  const messagesRef = useRef<Message[]>([])
+  const sessionRef = useRef<string>(`session-${uid()}`)
+
+  const setMessagesSynced = useCallback(
+    (updater: (prev: Message[]) => Message[]) => {
+      setMessages(prev => {
+        const next = updater(prev)
+        messagesRef.current = next
+        return next
+      })
+    },
+    [],
+  )
 
   const sendMessage = useCallback(async (content: string) => {
-    if (!content.trim() || isLoading) return
+    const trimmed = content.trim()
+    if (!trimmed || isLoading) return
 
-    const userMsg: Message = { id: uid(), role: 'user', content: content.trim() }
+    const userMsg: Message = { id: uid(), role: 'user', content: trimmed }
     const assistantId = uid()
     const assistantMsg: Message = { id: assistantId, role: 'assistant', content: '', isStreaming: true }
 
-    setMessages(prev => [...prev, userMsg, assistantMsg])
+    // The server treats the transcript we send as authoritative, so history
+    // must be captured before the placeholder bubble is added.
+    const history = [...messagesRef.current, userMsg].map(m => ({ role: m.role, content: m.content }))
+
+    setMessagesSynced(prev => [...prev, userMsg, assistantMsg])
     setIsLoading(true)
+    setStatus(null)
 
-    abortRef.current = new AbortController()
+    const controller = new AbortController()
+    abortRef.current = controller
 
-    // Build history from current messages + new user message for the API
-    const history = [...messages, userMsg].map(m => ({ role: m.role, content: m.content }))
+    let accumulated = ''
+    let streamError: string | null = null
+
+    const handleEvent = (raw: string): boolean => {
+      const line = raw.trim()
+      if (!line.startsWith('data:')) return false
+
+      const payload = line.slice(5).trim()
+      if (payload === '[DONE]') return true
+
+      let parsed: {
+        token?: string
+        stage?: string
+        message?: string
+        error?: string
+        partial?: boolean
+      }
+      try {
+        parsed = JSON.parse(payload)
+      } catch {
+        // A malformed frame is not worth destroying a good answer over.
+        console.warn('CardAI: skipping unparseable SSE frame', payload.slice(0, 120))
+        return false
+      }
+
+      if (parsed.stage) {
+        setStatus(parsed.message ?? null)
+        return false
+      }
+
+      if (parsed.error) {
+        streamError = parsed.error
+        // `partial` means tokens already reached the user; keep them and
+        // append a note rather than replacing the answer with the error.
+        if (parsed.partial && accumulated) {
+          setMessagesSynced(prev =>
+            prev.map(m => (m.id === assistantId ? { ...m, errorNote: parsed.error } : m)),
+          )
+        }
+        return false
+      }
+
+      if (parsed.token) {
+        accumulated += parsed.token
+        setStatus(null)
+        setMessagesSynced(prev =>
+          prev.map(m => (m.id === assistantId ? { ...m, content: accumulated } : m)),
+        )
+      }
+      return false
+    }
 
     try {
       const response = await fetch(API_URL, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ messages: history, session_id: sessionId, region }),
-        signal: abortRef.current.signal,
+        body: JSON.stringify({ messages: history, session_id: sessionRef.current, region }),
+        signal: controller.signal,
       })
 
       if (!response.ok || !response.body) {
@@ -51,77 +128,77 @@ export function useChat(sessionId: string, region: Region = 'US') {
 
       const reader = response.body.getReader()
       const decoder = new TextDecoder()
-      let accumulated = ''
+      // SSE frames do not align with network chunks. Without carrying the
+      // trailing partial line over to the next read, any event split across
+      // two chunks parsed as invalid JSON and blew up the whole message.
+      let buffer = ''
+      let done = false
 
-      while (true) {
-        const { done, value } = await reader.read()
-        if (done) break
+      while (!done) {
+        const { done: streamDone, value } = await reader.read()
+        if (streamDone) break
 
-        const chunk = decoder.decode(value, { stream: true })
-        const lines = chunk.split('\n')
+        buffer += decoder.decode(value, { stream: true })
+        const lines = buffer.split('\n')
+        buffer = lines.pop() ?? ''  // last element is an incomplete line
 
         for (const line of lines) {
-          const trimmed = line.trim()
-          if (!trimmed.startsWith('data: ')) continue
-
-          const payload = trimmed.slice(6)
-          if (payload === '[DONE]') break
-
-          try {
-            const parsed = JSON.parse(payload)
-            if (parsed.token) {
-              accumulated += parsed.token
-              setMessages(prev =>
-                prev.map(m =>
-                  m.id === assistantId ? { ...m, content: accumulated } : m
-                )
-              )
-            }
-            // heartbeat = server is retrying after a 429, ignore silently
-            if (parsed.heartbeat) continue
-            if (parsed.error) {
-              throw new Error(parsed.error)
-            }
-          } catch (e) {
-            if ((e as Error).message !== 'Unexpected token') {
-              throw e
-            }
-          }
+          if (handleEvent(line)) { done = true; break }
         }
       }
 
-      // Mark streaming complete
-      setMessages(prev =>
-        prev.map(m => m.id === assistantId ? { ...m, isStreaming: false } : m)
+      buffer += decoder.decode()
+      if (buffer.trim()) handleEvent(buffer)
+
+      if (streamError && !accumulated) throw new Error(streamError)
+
+      setMessagesSynced(prev =>
+        prev.map(m => (m.id === assistantId ? { ...m, isStreaming: false } : m)),
       )
     } catch (err) {
-      if ((err as Error).name === 'AbortError') return
+      if ((err as Error).name === 'AbortError') {
+        setMessagesSynced(prev =>
+          prev.map(m => (m.id === assistantId ? { ...m, isStreaming: false } : m)),
+        )
+        return
+      }
 
       const errorText = (err as Error).message || 'Something went wrong. Please try again.'
-      setMessages(prev =>
+      setMessagesSynced(prev =>
         prev.map(m =>
           m.id === assistantId
-            ? { ...m, content: errorText, isStreaming: false, isError: true }
-            : m
-        )
+            ? accumulated
+              // Never discard text the user already read.
+              ? { ...m, isStreaming: false, errorNote: errorText }
+              : { ...m, content: errorText, isStreaming: false, isError: true }
+            : m,
+        ),
       )
     } finally {
       setIsLoading(false)
+      setStatus(null)
+      abortRef.current = null
     }
-  }, [messages, isLoading, sessionId, region])
+  }, [isLoading, region, setMessagesSynced])
 
   const stopStreaming = useCallback(() => {
     abortRef.current?.abort()
     setIsLoading(false)
-    setMessages(prev =>
-      prev.map(m => m.isStreaming ? { ...m, isStreaming: false } : m)
-    )
-  }, [])
+    setStatus(null)
+    setMessagesSynced(prev => prev.map(m => (m.isStreaming ? { ...m, isStreaming: false } : m)))
+  }, [setMessagesSynced])
 
   const clearChat = useCallback(() => {
-    stopStreaming()
+    abortRef.current?.abort()
+    setIsLoading(false)
+    setStatus(null)
+    // A new session id is what actually resets the conversation: the old one
+    // kept every prior turn alive in the server's memory, so "New chat" only
+    // ever cleared the screen.
+    sessionRef.current = `session-${uid()}`
+    messagesRef.current = []
     setMessages([])
-  }, [stopStreaming])
+  }, [])
 
-  return { messages, isLoading, sendMessage, stopStreaming, clearChat }
+  return { messages, isLoading, status, sendMessage, stopStreaming, clearChat }
 }

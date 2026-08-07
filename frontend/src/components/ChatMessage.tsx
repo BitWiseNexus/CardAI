@@ -4,9 +4,11 @@ import type { Message } from '../hooks/useChat'
 
 interface Props {
   message: Message
+  /** Live pipeline stage from the server, e.g. "Checking live card data…". */
+  status?: string | null
 }
 
-export function ChatMessage({ message }: Props) {
+export function ChatMessage({ message, status }: Props) {
   const isUser = message.role === 'user'
 
   if (isUser) {
@@ -40,14 +42,28 @@ export function ChatMessage({ message }: Props) {
           } ${message.isStreaming && !message.content ? 'min-w-16' : ''}`}
         >
           {message.content === '' && message.isStreaming ? (
-            /* Typing dots while waiting for first token */
-            <TypingDots />
+            /* Typing dots plus whatever stage the server is on. The search
+               agent can take tens of seconds on a cold region, and silent
+               dots made that look like the app had hung. */
+            <div className="flex items-center gap-2.5">
+              <TypingDots />
+              {status && (
+                <span className="text-xs text-zinc-500 animate-fade-in">{status}</span>
+              )}
+            </div>
           ) : (
             <div className={`prose text-sm ${message.isStreaming ? 'streaming-cursor' : ''}`}>
               <ReactMarkdown remarkPlugins={[remarkGfm]}>
                 {message.content}
               </ReactMarkdown>
             </div>
+          )}
+
+          {/* Stream broke after some text arrived — keep the answer, flag it */}
+          {message.errorNote && (
+            <p className="mt-2.5 pt-2.5 border-t border-rose-500/20 text-[11px] text-rose-400/90">
+              This answer was cut short: {message.errorNote}
+            </p>
           )}
         </div>
       </div>

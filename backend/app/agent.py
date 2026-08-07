@@ -1,17 +1,21 @@
 """
-ReAct Web Search Agent for credit card data (Phase 3).
+Web Search Agent for credit card data.
 
 For each user query:
 1. Formulates targeted search queries for the card type + region
 2. Calls Tavily search API to get live web results
 3. Feeds results to the LLM chain for structured extraction into CreditCard objects
-4. Upserts into Supabase and rebuilds FAISS index
-5. Returns list of fresh CreditCard objects ready for RAG context
+4. Upserts into Supabase and refreshes the FAISS index
+5. Returns the fresh CreditCard objects
 
 Design rules:
-- Cache-first: if Supabase has rows for this region fetched < TTL hours ago,
-  skip the search entirely and serve cached rows.
-- Never crash the chat: every failure path logs and returns [] / cached rows.
+- **Cache-first, scoped per (region, card_type).** A region-wide TTL meant one
+  fuel-card search marked all of India fresh for a day.
+- **Always close the loop.** Every attempt calls db.mark_search_complete, even
+  when it extracts nothing, so a persistently failing slice backs off instead
+  of re-searching on every single message.
+- **Never crash the chat.** Every failure path logs and returns [].
+- **Never invent numbers.** Unknown fees are None, not 0. See app/models.py.
 """
 
 from __future__ import annotations
@@ -34,9 +38,11 @@ load_dotenv()
 log = logging.getLogger("agent")
 
 CACHE_TTL_HOURS = int(os.environ.get("CARD_CACHE_TTL_HOURS", "24"))
+EMPTY_RETRY_HOURS = int(os.environ.get("CARD_EMPTY_RETRY_HOURS", "6"))
 TAVILY_MAX_RESULTS = 5
 TAVILY_BATCH_SIZE = 2      # parallel searches per batch
 TAVILY_BATCH_DELAY = 0.5   # seconds between batches (rate-limit courtesy)
+TAVILY_TIMEOUT = 20.0      # seconds per search
 
 
 # ---------------------------------------------------------------------------
@@ -138,7 +144,7 @@ def _build_search_queries(search_query: SearchQuery) -> list[str]:
 async def _search_web(queries: list[str], region: Region) -> tuple[list[str], list[str]]:
     """
     Runs Tavily searches in parallel batches. Returns (raw text snippets, source urls).
-    Tavily config: search_depth="advanced", include_answer=True, max_results=5.
+    Every search is individually timed out so one slow call can't stall the chat.
     """
     api_key = os.environ.get("TAVILY_API_KEY")
     if not api_key:
@@ -151,13 +157,19 @@ async def _search_web(queries: list[str], region: Region) -> tuple[list[str], li
 
     async def _one(query: str) -> dict[str, Any]:
         try:
-            return await client.search(
-                query=query,
-                search_depth="advanced",
-                include_answer=True,
-                max_results=TAVILY_MAX_RESULTS,
-                country="india" if region == Region.IN else "united states",
+            return await asyncio.wait_for(
+                client.search(
+                    query=query,
+                    search_depth="advanced",
+                    include_answer=True,
+                    max_results=TAVILY_MAX_RESULTS,
+                    country="india" if region == Region.IN else "united states",
+                ),
+                timeout=TAVILY_TIMEOUT,
             )
+        except asyncio.TimeoutError:
+            log.error("Tavily search timed out after %.0fs for '%s'", TAVILY_TIMEOUT, query)
+            return {}
         except Exception as exc:  # noqa: BLE001
             log.error("Tavily search failed for '%s': %s", query, exc)
             return {}
@@ -202,21 +214,22 @@ Extract ALL distinct credit card products you can identify.
 Return ONLY a valid JSON array. Each element must follow this exact schema:
 [
   {{
-    "name": "string — full card name",
+    "name": "string — the card's official product name only",
     "issuer": "string — bank name (e.g. {issuer_examples})",
-    "annual_fee": number,
-    "regular_apr_low": number,
-    "regular_apr_high": number,
-    "signup_bonus": "string — welcome benefit description, or 'None'",
-    "signup_bonus_value_usd": number,
+    "annual_fee": number or null,
+    "joining_fee": number or null,
+    "regular_apr_low": number or null,
+    "regular_apr_high": number or null,
+    "signup_bonus": "string — welcome benefit description, or null",
+    "signup_bonus_value_local": number or null,
     "reward_multipliers": {{
       "travel": number, "dining": number, "groceries": number, "gas": number,
       "online_shopping": number, "other": number,
       "fuel": number, "utilities": number, "emi_transactions": number
     }},
     "lounge_access": boolean,
-    "foreign_transaction_fee": number,
-    "credit_score_required": "Excellent | Good | Fair | Poor",
+    "foreign_transaction_fee": number or null,
+    "credit_score_required": "Excellent | Good | Fair | Poor | null",
     "source_url": "string — the URL the card info came from",
     "description": "string — 2-4 sentence qualitative summary covering perks, ideal user, and differentiators",
     "region": "{region}",
@@ -224,17 +237,25 @@ Return ONLY a valid JSON array. Each element must follow this exact schema:
     "reward_type": "cashback | points | miles | null",
     "reward_rate_description": "string like '5 reward points per ₹150' or null",
     "fuel_surcharge_waiver": boolean,
-    "domestic_lounge_access": number of free domestic lounge visits per quarter or null,
-    "international_lounge_access": number of free international lounge visits per year or null,
-    "milestone_benefits": "string like '₹1000 voucher on ₹1L annual spend' or null",
-    "joining_fee": number
+    "domestic_lounge_access": number of free domestic lounge visits per quarter, "unlimited", or null,
+    "international_lounge_access": number of free international lounge visits per year, "unlimited", or null,
+    "milestone_benefits": "string like '₹1000 voucher on ₹1L annual spend' or null"
   }}
 ]
 
-Rules:
-- Fees are in {currency}. APRs are percentages.
-- If a numeric value is not mentioned, use 0 for fees/APR and 1.0 for reward multipliers.
-- Only include cards with at least a name, an issuer, and one concrete fact (fee, reward, or benefit).
+CRITICAL RULES — read carefully:
+- **Use null, never 0, for anything the sources do not state.** A 0 annual fee
+  means the card is genuinely free for life. If the fee is not mentioned, the
+  value is null. Writing 0 for an unknown fee is a serious factual error.
+- Only write 0 when a source explicitly says the card is free / lifetime free /
+  has no annual fee / has zero forex markup.
+- Fees are in {currency}, quoted exclusive of tax. APRs are annual percentages;
+  if a source gives a monthly rate (e.g. "3.5% per month"), multiply by 12.
+- "name" must be the product name alone. Strip site furniture such as
+  "Full Details", "Review", "Apply Now", star ratings like "(4.8)", and any
+  "- Best cards of {year}" suffix.
+- Reward multipliers default to 1.0 when there is no accelerated category.
+- Only include cards with a name, an issuer, and at least one concrete fact.
 - Do NOT invent data not present in the search results.
 - Do NOT wrap the output in markdown fences or add commentary.
 - If no cards are found, return an empty array [].
@@ -244,6 +265,80 @@ SEARCH RESULTS:
 """
 
 MAX_EXTRACTION_CHARS = 60_000
+# Cap the input per LLM call so the JSON array it has to write back fits inside
+# the response token budget. Overflowing produced truncated JSON, which failed
+# to parse and threw away the entire search.
+EXTRACTION_CHUNK_CHARS = 22_000
+EXTRACTION_MAX_TOKENS = 16_000
+
+# Site furniture the extractor keeps dragging into card names
+_NAME_NOISE = re.compile(
+    r"\s*(?:[-–—|:]\s*)?(?:"
+    r"full\s+details?|details?|reviews?|review\s+\d{4}|apply\s+(?:now|online)|"
+    r"features?\s*(?:&|and)\s*benefits?|benefits?\s*(?:&|and)\s*features?|"
+    r"eligibility|how\s+to\s+apply|check\s+offers?|know\s+more|read\s+more|"
+    r"best\s+cards?\s+(?:of\s+)?\d{4}|\d{4}\s+edition|compare|charges"
+    r")\s*$",
+    re.IGNORECASE,
+)
+_NAME_RATING = re.compile(r"\s*[\(\[]\s*\d(?:\.\d)?\s*(?:/\s*5)?\s*(?:stars?)?\s*[\)\]]", re.IGNORECASE)
+_NAME_TRAILING_PUNCT = re.compile(r"^[\s\-–—:|,.]+|[\s\-–—:|,]+$")
+
+
+def normalise_card_name(raw: str) -> str:
+    """
+    Clean a card name extracted from a web page.
+
+    Real example that reached production: "IDFC FIRST Bank Select (4.8) Full
+    Details". Because upserts conflict on (name, issuer), every scraped
+    variant of a name became a separate row, so the table slowly filled with
+    near-duplicates of the same card.
+    """
+    name = re.sub(r"\s+", " ", raw or "").strip()
+    name = _NAME_RATING.sub("", name)
+    # Noise can stack: "… Review | Full Details"
+    for _ in range(3):
+        cleaned = _NAME_NOISE.sub("", name)
+        if cleaned == name:
+            break
+        name = cleaned
+    name = _NAME_TRAILING_PUNCT.sub("", name)
+    return re.sub(r"\s+", " ", name).strip()
+
+
+def _identity_key(name: str, issuer: str) -> tuple[str, str]:
+    """Dedup key that ignores the optional 'Credit Card' suffix and punctuation."""
+    def slug(text: str) -> str:
+        text = re.sub(r"\b(credit\s+card|card)\b", " ", text.lower())
+        return re.sub(r"[^a-z0-9]+", "", text)
+    return slug(name), slug(issuer)
+
+
+def _loads_tolerant(text: str) -> list[Any]:
+    """
+    Parse a JSON array, salvaging a truncated response.
+
+    A response cut off at the token limit used to raise and discard every card
+    in the batch. Trimming back to the last complete object recovers the ones
+    the model did finish.
+    """
+    try:
+        return json.loads(text)
+    except json.JSONDecodeError:
+        pass
+
+    closes = [i for i, ch in enumerate(text) if ch == "}"]
+    for cut in reversed(closes[-80:]):
+        candidate = text[: cut + 1].rstrip().rstrip(",") + "]"
+        try:
+            parsed = json.loads(candidate)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(parsed, list) and parsed:
+            log.warning("Salvaged %d card(s) from truncated LLM JSON", len(parsed))
+            return parsed
+
+    raise ValueError(f"Unparseable JSON from LLM: {text[:300]}")
 
 
 def _parse_cards_json(raw_response: str, region: Region, fallback_url: str) -> list[CreditCard]:
@@ -252,31 +347,34 @@ def _parse_cards_json(raw_response: str, region: Region, fallback_url: str) -> l
     clean = re.sub(r"```$", "", clean.strip())
 
     # Tolerate prose around the array — grab the outermost [...]
-    start, end = clean.find("["), clean.rfind("]")
-    if start == -1 or end == -1 or end <= start:
+    start = clean.find("[")
+    if start == -1:
         raise ValueError(f"No JSON array found in LLM output: {clean[:300]}")
-    clean = clean[start : end + 1]
+    end = clean.rfind("]")
+    clean = clean[start : end + 1] if end > start else clean[start:]
 
-    data: list[dict[str, Any]] = json.loads(clean)
+    data = _loads_tolerant(clean)
 
     cards: list[CreditCard] = []
     for raw_card in data:
         if not isinstance(raw_card, dict):
             continue
+
+        name = normalise_card_name(str(raw_card.get("name") or ""))
+        if len(name) < 3:
+            continue
+        raw_card["name"] = name
+
         raw_card.setdefault("region", region.value)
         raw_card.setdefault("currency", "INR" if region == Region.IN else "USD")
-        raw_card.setdefault("signup_bonus", "None")
         if not raw_card.get("source_url"):
             raw_card["source_url"] = fallback_url
-        # Models sometimes emit APR high < low or negatives — clamp instead of dropping
-        try:
-            low = float(raw_card.get("regular_apr_low") or 0)
-            high = float(raw_card.get("regular_apr_high") or 0)
-            raw_card["regular_apr_low"] = max(low, 0.0)
-            raw_card["regular_apr_high"] = max(high, raw_card["regular_apr_low"])
-        except (TypeError, ValueError):
-            raw_card["regular_apr_low"] = 0.0
-            raw_card["regular_apr_high"] = 0.0
+
+        # A card with no usable prose is dead weight in the vector index.
+        # Synthesise one from the facts rather than dropping the card.
+        if len(str(raw_card.get("description") or "").strip()) < 10:
+            raw_card["description"] = _synthesise_description(raw_card)
+
         try:
             cards.append(CreditCard(**raw_card))
         except ValidationError as exc:
@@ -285,65 +383,137 @@ def _parse_cards_json(raw_response: str, region: Region, fallback_url: str) -> l
     return cards
 
 
+def _synthesise_description(raw_card: dict[str, Any]) -> str:
+    """Build a minimal description so a fact-only card still embeds usefully."""
+    bits = [f"{raw_card.get('name')} is a credit card issued by {raw_card.get('issuer')}."]
+    if raw_card.get("reward_type"):
+        bits.append(f"It earns {raw_card['reward_type']}.")
+    if raw_card.get("lounge_access"):
+        bits.append("It includes airport lounge access.")
+    if raw_card.get("milestone_benefits"):
+        bits.append(f"Milestone benefits: {raw_card['milestone_benefits']}.")
+    return " ".join(bits)
+
+
+def _chunk_snippets(snippets: list[str], budget: int = EXTRACTION_CHUNK_CHARS) -> list[str]:
+    """Group snippets into chunks that each fit one extraction call."""
+    chunks: list[str] = []
+    current: list[str] = []
+    size = 0
+
+    for snippet in snippets:
+        snippet = snippet[:budget]
+        if current and size + len(snippet) > budget:
+            chunks.append("\n\n---\n\n".join(current))
+            current, size = [], 0
+        current.append(snippet)
+        size += len(snippet)
+
+    if current:
+        chunks.append("\n\n---\n\n".join(current))
+    return chunks
+
+
 async def _extract_cards_from_results(
     raw_results: list[str], region: Region, source_urls: list[str]
 ) -> list[CreditCard]:
     """
-    Sends combined search results to the LLM chain (Groq → Cerebras → Gemini)
-    for structured extraction into CreditCard objects.
+    Send search results to the LLM chain for structured extraction.
+
+    Results are chunked so each call's JSON response fits comfortably inside
+    the token budget, and chunks run concurrently.
     """
     if not raw_results:
         return []
 
-    combined = "\n\n---\n\n".join(raw_results)[:MAX_EXTRACTION_CHARS]
-    is_india = region == Region.IN
-    prompt = EXTRACTION_PROMPT.format(
-        region_label="Indian" if is_india else "US",
-        region=region.value,
-        currency="INR" if is_india else "USD",
-        issuer_examples="HDFC Bank, ICICI Bank, Axis Bank, SBI Cards" if is_india
-        else "Chase, American Express, Citi, Capital One",
-        raw_text=combined,
-    )
+    total_chars = 0
+    capped: list[str] = []
+    for snippet in raw_results:
+        if total_chars >= MAX_EXTRACTION_CHARS:
+            break
+        capped.append(snippet[: MAX_EXTRACTION_CHARS - total_chars])
+        total_chars += len(capped[-1])
 
-    try:
-        response = await llm.complete(prompt, temperature=0.0)
-        fallback_url = source_urls[0] if source_urls else "https://tavily.com/search"
-        cards = _parse_cards_json(response, region, fallback_url)
-        log.info("Extracted %d valid card(s) for region %s", len(cards), region.value)
-        return cards
-    except Exception as exc:  # noqa: BLE001
-        log.error("Card extraction failed: %s", exc)
-        return []
+    is_india = region == Region.IN
+    fallback_url = source_urls[0] if source_urls else "https://tavily.com/search"
+    chunks = _chunk_snippets(capped)
+
+    async def _extract(chunk: str) -> list[CreditCard]:
+        prompt = EXTRACTION_PROMPT.format(
+            region_label="Indian" if is_india else "US",
+            region=region.value,
+            currency="INR" if is_india else "USD",
+            issuer_examples="HDFC Bank, ICICI Bank, Axis Bank, SBI Cards" if is_india
+            else "Chase, American Express, Citi, Capital One",
+            year=datetime.now().year,
+            raw_text=chunk,
+        )
+        try:
+            response = await llm.complete(
+                prompt, temperature=0.0, max_tokens=EXTRACTION_MAX_TOKENS
+            )
+            return _parse_cards_json(response, region, fallback_url)
+        except Exception as exc:  # noqa: BLE001 — one bad chunk shouldn't sink the rest
+            log.error("Card extraction failed for one chunk: %s", exc)
+            return []
+
+    results = await asyncio.gather(*[_extract(c) for c in chunks])
+    cards = [card for batch in results for card in batch]
+    log.info(
+        "Extracted %d valid card(s) for region %s from %d chunk(s)",
+        len(cards), region.value, len(chunks),
+    )
+    return cards
 
 
 # ---------------------------------------------------------------------------
 # Dedup + persistence
 # ---------------------------------------------------------------------------
 
+def _merge(base: CreditCard, other: CreditCard) -> CreditCard:
+    """Fill gaps in *base* from *other*; known values always beat None."""
+    merged = base.model_dump()
+    for field, value in other.model_dump().items():
+        if merged.get(field) is None and value is not None:
+            merged[field] = value
+    # Prefer the richer description and the more complete name
+    if len(other.description) > len(base.description):
+        merged["description"] = other.description
+    if len(other.name) > len(base.name):
+        merged["name"] = other.name
+    merged["lounge_access"] = base.lounge_access or other.lounge_access
+    merged["fuel_surcharge_waiver"] = base.fuel_surcharge_waiver or other.fuel_surcharge_waiver
+    return CreditCard(**merged)
+
+
 def _dedupe_cards(cards: list[CreditCard]) -> list[CreditCard]:
-    """Deduplicate by (name, issuer), case-insensitive, keeping the first occurrence."""
-    seen: set[tuple[str, str]] = set()
-    unique: list[CreditCard] = []
+    """
+    Collapse duplicates by normalised (name, issuer), merging their facts.
+
+    Different search results describe the same card with different gaps, so
+    merging recovers more than keeping whichever copy happened to come first.
+    """
+    unique: dict[tuple[str, str], CreditCard] = {}
     for card in cards:
-        key = (card.name.strip().lower(), card.issuer.strip().lower())
-        if key not in seen:
-            seen.add(key)
-            unique.append(card)
-    return unique
+        key = _identity_key(card.name, card.issuer)
+        unique[key] = _merge(unique[key], card) if key in unique else card
+    return list(unique.values())
 
 
-async def _store_cards(cards: list[CreditCard]) -> None:
-    """Upsert into Supabase and rebuild the FAISS index (both off the event loop)."""
+async def _store_cards(cards: list[CreditCard]) -> int:
+    """Upsert into Supabase and refresh the FAISS index (both off the event loop)."""
     if not cards:
-        return
+        return 0
     try:
-        await asyncio.to_thread(db.upsert_cards, cards)
+        stored = await asyncio.to_thread(db.upsert_cards, cards)
         all_cards = await asyncio.to_thread(db.get_all_cards)
+        # Only new/changed descriptions are embedded — see vector_store.build_index
         await asyncio.to_thread(vector_store.build_index, all_cards)
-        log.info("Stored %d card(s) and rebuilt FAISS index (%d total)", len(cards), len(all_cards))
+        log.info("Stored %d card(s); index now covers %d", len(stored), len(all_cards))
+        return len(stored)
     except Exception as exc:  # noqa: BLE001
         log.error("Failed to store cards / rebuild index: %s", exc)
+        return 0
 
 
 # ---------------------------------------------------------------------------
@@ -352,37 +522,45 @@ async def _store_cards(cards: list[CreditCard]) -> None:
 
 async def fetch_cards_for_query(search_query: SearchQuery) -> list[CreditCard]:
     """
-    Main entry point. Checks cache TTL, runs search if stale, returns cards.
+    Main entry point. Checks the (region, card_type) cache, searches if stale.
     Never raises — the chat must keep working even if search/extraction fails.
     """
+    region = search_query.region
+    card_type = search_query.card_type_hint
+
     try:
-        stale = await asyncio.to_thread(db.is_cache_stale, search_query.region, CACHE_TTL_HOURS)
+        stale = await asyncio.to_thread(
+            db.is_search_stale, region, card_type, CACHE_TTL_HOURS, EMPTY_RETRY_HOURS
+        )
     except Exception as exc:  # noqa: BLE001
         log.error("Cache check crashed (assuming stale): %s", exc)
         stale = True
 
     if not stale:
-        log.info("Cache fresh for region %s — skipping web search", search_query.region.value)
         return []
 
     if not os.environ.get("TAVILY_API_KEY"):
         log.warning("Cache stale but TAVILY_API_KEY missing — serving existing data only")
         return []
 
+    cards: list[CreditCard] = []
+    stored = 0
     try:
         queries = _build_search_queries(search_query)
         log.info("Search agent firing %d quer(ies): %s", len(queries), queries)
 
-        snippets, urls = await _search_web(queries, search_query.region)
-        if not snippets:
-            return []
-
-        cards = _dedupe_cards(
-            await _extract_cards_from_results(snippets, search_query.region, urls)
-        )
-        if cards:
-            await _store_cards(cards)
-        return cards
+        snippets, urls = await _search_web(queries, region)
+        if snippets:
+            cards = _dedupe_cards(await _extract_cards_from_results(snippets, region, urls))
+            stored = await _store_cards(cards)
     except Exception as exc:  # noqa: BLE001
         log.error("Search agent failed (chat continues with cached data): %s", exc)
-        return []
+    finally:
+        # Record the attempt either way. Without this, a slice that extracts
+        # nothing stays stale forever and re-searches on every message.
+        try:
+            await asyncio.to_thread(db.mark_search_complete, region, card_type, stored)
+        except Exception as exc:  # noqa: BLE001
+            log.warning("Could not record search attempt: %s", exc)
+
+    return cards if stored else []

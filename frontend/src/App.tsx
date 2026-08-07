@@ -3,8 +3,6 @@ import { useChat, type Region } from './hooks/useChat'
 import { ChatMessage } from './components/ChatMessage'
 import { ChatInput } from './components/ChatInput'
 
-const SESSION_ID = `session-${Math.random().toString(36).slice(2, 10)}`
-
 const REGIONS: { value: Region; label: string }[] = [
   { value: 'IN', label: 'India' },
   { value: 'US', label: 'US' },
@@ -23,7 +21,7 @@ function LogoMark({ className = 'w-9 h-9' }: { className?: string }) {
 
 export default function App() {
   const [region, setRegion] = useState<Region>('IN')
-  const { messages, isLoading, sendMessage, stopStreaming, clearChat } = useChat(SESSION_ID, region)
+  const { messages, isLoading, status, sendMessage, stopStreaming, clearChat } = useChat(region)
   const bottomRef = useRef<HTMLDivElement>(null)
   const isEmpty = messages.length === 0
 
@@ -104,7 +102,7 @@ export default function App() {
         ) : (
           <div className="max-w-3xl mx-auto py-8 px-1">
             {messages.map(msg => (
-              <ChatMessage key={msg.id} message={msg} />
+              <ChatMessage key={msg.id} message={msg} status={msg.isStreaming ? status : null} />
             ))}
             <div ref={bottomRef} className="h-2" />
           </div>

@@ -91,11 +91,17 @@ def parse_amount(value: Any) -> float | None:
 
 
 def _optional_amount(value: Any) -> float | None:
-    """BeforeValidator: coerce to a non-negative float, or None if unknown."""
+    """
+    BeforeValidator: coerce to a non-negative float, or None if unknown.
+
+    A negative amount is nonsense from a scraper, and clamping it to 0 would
+    assert the card is free — the exact failure mode this whole policy exists
+    to prevent. Unknown is the only safe reading.
+    """
     parsed = parse_amount(value)
-    if parsed is None:
+    if parsed is None or parsed < 0:
         return None
-    return max(parsed, 0.0)
+    return parsed
 
 
 def _optional_visits(value: Any) -> int | None:
@@ -263,13 +269,15 @@ class CreditCard(BaseModel):
         if any(v is not None and v != 0 for v in visits):
             self.lounge_access = True
 
-        # US cards don't have a separate joining fee; India quotes both
+        # US cards don't quote a separate joining fee; Indian cards quote both
         if self.region == Region.US:
             self.joining_fee = None
-        elif self.signup_bonus_value_local is None and self.signup_bonus_value_usd is not None:
-            # The extractor reports INR amounts in the *_usd field constantly.
-            # Treat it as a local-currency figure and clear the USD claim.
-            self.signup_bonus_value_local = self.signup_bonus_value_usd
+        else:
+            # The extractor reports INR amounts in the *_usd field constantly,
+            # which then rendered as "$5,000" on an Indian card. Any figure on
+            # an IN card is local currency, full stop.
+            if self.signup_bonus_value_local is None:
+                self.signup_bonus_value_local = self.signup_bonus_value_usd
             self.signup_bonus_value_usd = None
         return self
 

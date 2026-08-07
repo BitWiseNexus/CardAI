@@ -1,6 +1,7 @@
 """
-Phase 3 unit tests — region detection, card-type detection, search query
-construction, cache TTL behaviour, and card extraction parsing.
+Unit tests — region detection, card-type detection, numeric filter parsing,
+search query construction, cache TTL behaviour, extraction parsing, and the
+prompt context formatter.
 
 Unit tests mock Tavily and the LLM chain — zero API calls.
 Integration tests (real Tavily + LLM) are gated by RUN_INTEGRATION=1.
@@ -17,8 +18,15 @@ import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from app import agent
-from app.models import Region, SearchQuery
-from app.router import classify_intent, detect_card_type, detect_region
+from app.models import UNLIMITED, CreditCard, Region, SearchQuery, parse_amount
+from app.router import (
+    _build_sql_filter,
+    classify_intent,
+    detect_card_type,
+    detect_region,
+    format_context_for_prompt,
+    is_card_query,
+)
 
 RUN_INTEGRATION = os.environ.get("RUN_INTEGRATION") == "1"
 
@@ -99,8 +107,19 @@ def test_search_query_builder_no_hint_uses_generic():
 # Cache TTL behaviour (mocked DB + search)
 # ---------------------------------------------------------------------------
 
+@pytest.fixture
+def marks(monkeypatch):
+    """Capture db.mark_search_complete calls without touching Supabase."""
+    recorded: list[tuple] = []
+    monkeypatch.setattr(
+        agent.db, "mark_search_complete",
+        lambda region, card_type, found: recorded.append((region, card_type, found)),
+    )
+    return recorded
+
+
 @pytest.mark.asyncio
-async def test_cache_ttl_fresh(monkeypatch):
+async def test_cache_ttl_fresh(monkeypatch, marks):
     """Fresh cache (< TTL) → no web search fired."""
     search_called = False
 
@@ -109,7 +128,7 @@ async def test_cache_ttl_fresh(monkeypatch):
         search_called = True
         return [], []
 
-    monkeypatch.setattr(agent.db, "is_cache_stale", lambda region, hours: False)
+    monkeypatch.setattr(agent.db, "is_search_stale", lambda *a, **k: False)
     monkeypatch.setattr(agent, "_search_web", _spy_search)
     monkeypatch.setenv("TAVILY_API_KEY", "test-key")
 
@@ -118,10 +137,11 @@ async def test_cache_ttl_fresh(monkeypatch):
 
     assert result == []
     assert search_called is False
+    assert marks == []  # a skipped search must not reset the TTL
 
 
 @pytest.mark.asyncio
-async def test_cache_ttl_stale(monkeypatch):
+async def test_cache_ttl_stale(monkeypatch, marks):
     """Stale cache (> TTL) → web search fires."""
     search_called = False
 
@@ -130,7 +150,7 @@ async def test_cache_ttl_stale(monkeypatch):
         search_called = True
         return [], []
 
-    monkeypatch.setattr(agent.db, "is_cache_stale", lambda region, hours: True)
+    monkeypatch.setattr(agent.db, "is_search_stale", lambda *a, **k: True)
     monkeypatch.setattr(agent, "_search_web", _spy_search)
     monkeypatch.setenv("TAVILY_API_KEY", "test-key")
 
@@ -142,9 +162,49 @@ async def test_cache_ttl_stale(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_stale_but_no_tavily_key(monkeypatch):
+async def test_empty_search_is_still_recorded(monkeypatch, marks):
+    """
+    A search that extracts nothing must still start a TTL window.
+
+    Otherwise the slice stays stale forever and Tavily fires on every message.
+    """
+    async def _no_results(queries, region):
+        return [], []
+
+    monkeypatch.setattr(agent.db, "is_search_stale", lambda *a, **k: True)
+    monkeypatch.setattr(agent, "_search_web", _no_results)
+    monkeypatch.setenv("TAVILY_API_KEY", "test-key")
+
+    sq = SearchQuery(raw_query="best fuel cards", region=Region.IN, card_type_hint="fuel")
+    await agent.fetch_cards_for_query(sq)
+
+    assert marks == [(Region.IN, "fuel", 0)]
+
+
+@pytest.mark.asyncio
+async def test_search_scoped_per_card_type(monkeypatch, marks):
+    """The staleness check is keyed on card type, not just region."""
+    seen: list[tuple] = []
+
+    def _spy_stale(region, card_type, hours, empty_retry_hours):
+        seen.append((region, card_type))
+        return False
+
+    monkeypatch.setattr(agent.db, "is_search_stale", _spy_stale)
+    await agent.fetch_cards_for_query(
+        SearchQuery(raw_query="fuel cards", region=Region.IN, card_type_hint="fuel")
+    )
+    await agent.fetch_cards_for_query(
+        SearchQuery(raw_query="travel cards", region=Region.IN, card_type_hint="travel")
+    )
+
+    assert seen == [(Region.IN, "fuel"), (Region.IN, "travel")]
+
+
+@pytest.mark.asyncio
+async def test_stale_but_no_tavily_key(monkeypatch, marks):
     """Stale cache but missing TAVILY_API_KEY → no crash, empty result."""
-    monkeypatch.setattr(agent.db, "is_cache_stale", lambda region, hours: True)
+    monkeypatch.setattr(agent.db, "is_search_stale", lambda *a, **k: True)
     monkeypatch.delenv("TAVILY_API_KEY", raising=False)
 
     sq = SearchQuery(raw_query="best cards", region=Region.IN)
@@ -228,7 +288,7 @@ def test_usd_card_extraction():
     assert card.region == Region.US
     assert card.currency == "USD"
     assert card.annual_fee == 95
-    assert card.joining_fee == 0
+    assert card.joining_fee is None  # US cards don't quote a joining fee
 
 
 def test_extraction_clamps_bad_apr():
@@ -241,6 +301,209 @@ def test_extraction_clamps_bad_apr():
 def test_dedupe_cards():
     cards = agent._parse_cards_json(_INR_CARD_JSON, Region.IN, "u") * 2
     assert len(agent._dedupe_cards(cards)) == 1
+
+
+def test_inr_bonus_value_moves_to_local_currency():
+    """An INR figure must never sit in the *_usd column — it rendered as '$'."""
+    card = agent._parse_cards_json(_INR_CARD_JSON, Region.IN, "u")[0]
+    assert card.signup_bonus_value_usd is None
+    assert card.signup_bonus_value_local == 30
+
+
+# ---------------------------------------------------------------------------
+# Unknown ≠ zero
+# ---------------------------------------------------------------------------
+
+_UNKNOWN_FEE_JSON = """
+[{"name": "Mystery Card", "issuer": "Some Bank", "annual_fee": null,
+  "regular_apr_low": null, "regular_apr_high": null,
+  "source_url": "u", "description": "A card whose fee the page never states."}]
+"""
+
+
+def test_unknown_fee_stays_none():
+    """
+    The single most damaging bug: undisclosed fees became 0, and 0 means free.
+    """
+    card = agent._parse_cards_json(_UNKNOWN_FEE_JSON, Region.IN, "u")[0]
+    assert card.annual_fee is None
+    assert card.regular_apr_low is None
+
+
+def _card_block(card) -> str:
+    """The rendered card only, without the shared context preamble."""
+    from app.router import CONTEXT_PREAMBLE
+    rendered = format_context_for_prompt(
+        {"sql_results": [card.model_dump()], "vector_results": []}
+    )
+    return rendered.replace(CONTEXT_PREAMBLE, "")
+
+
+def test_unknown_fee_is_not_rendered_as_free():
+    card = agent._parse_cards_json(_UNKNOWN_FEE_JSON, Region.IN, "u")[0]
+    block = _card_block(card)
+    assert "Annual Fee" not in block
+    assert "lifetime free" not in block.lower()
+    # The preamble must still tell the model that absence means unknown
+    assert "not disclosed" in format_context_for_prompt(
+        {"sql_results": [card.model_dump()], "vector_results": []}
+    ).lower()
+
+
+def test_genuine_zero_fee_is_rendered_as_free():
+    raw = ('[{"name": "Freebie Card", "issuer": "Some Bank", "annual_fee": 0,'
+           ' "source_url": "u", "description": "A genuinely lifetime free card."}]')
+    card = agent._parse_cards_json(raw, Region.IN, "u")[0]
+    assert "Annual Fee: none (lifetime free)" in _card_block(card)
+
+
+def test_zero_apr_is_omitted_not_reported():
+    """Every Indian row had APR 0–0%; the prompt used to print it as fact."""
+    raw = ('[{"name": "Some Card", "issuer": "Some Bank", "regular_apr_low": 0,'
+           ' "regular_apr_high": 0, "source_url": "u", "description": "An Indian card."}]')
+    card = agent._parse_cards_json(raw, Region.IN, "u")[0]
+    assert "APR" not in _card_block(card)
+
+
+def test_inr_amounts_use_rupee_symbol():
+    card = agent._parse_cards_json(_INR_CARD_JSON, Region.IN, "u")[0]
+    block = _card_block(card)
+    assert "₹2,500" in block
+    assert "$2,500" not in block
+
+
+def test_lounge_facts_are_consistent():
+    """"Lounge Access: No" used to print next to "8 visits/quarter"."""
+    raw = ('[{"name": "Lounge Card", "issuer": "Some Bank", "lounge_access": false,'
+           ' "domestic_lounge_access": 8, "international_lounge_access": "unlimited",'
+           ' "source_url": "u", "description": "Card with lounge visits."}]')
+    card = agent._parse_cards_json(raw, Region.IN, "u")[0]
+    assert card.lounge_access is True
+    assert card.international_lounge_access == UNLIMITED
+    block = format_context_for_prompt({"sql_results": [card.model_dump()], "vector_results": []})
+    assert "domestic 8 per quarter" in block
+    assert "international unlimited per year" in block
+
+
+def test_off_vocabulary_credit_score_does_not_reject_card():
+    """A "750+" tier used to fail the DB CHECK and drop the whole upsert batch."""
+    raw = ('[{"name": "Score Card", "issuer": "Some Bank", "credit_score_required": "750+",'
+           ' "source_url": "u", "description": "Needs a high score."}]')
+    card = agent._parse_cards_json(raw, Region.US, "u")[0]
+    assert card.credit_score_required == "Excellent"
+
+
+# ---------------------------------------------------------------------------
+# Name hygiene
+# ---------------------------------------------------------------------------
+
+@pytest.mark.parametrize("raw, expected", [
+    ("IDFC FIRST Bank Select (4.8) Full Details", "IDFC FIRST Bank Select"),
+    ("HDFC Regalia Gold Credit Card - Review", "HDFC Regalia Gold Credit Card"),
+    ("Axis Atlas  Credit   Card", "Axis Atlas Credit Card"),
+    ("SBI Card ELITE | Apply Now", "SBI Card ELITE"),
+    ("Amex Platinum — Best cards of 2026", "Amex Platinum"),
+])
+def test_card_name_normalisation(raw, expected):
+    assert agent.normalise_card_name(raw) == expected
+
+
+def test_dedupe_merges_name_variants_and_fills_gaps():
+    """Variant names forked new DB rows instead of updating the same card."""
+    sparse = CreditCard(name="HDFC Regalia Gold", issuer="HDFC Bank",
+                        source_url="u", description="A premium lifestyle card.")
+    rich = CreditCard(name="HDFC Regalia Gold Credit Card", issuer="HDFC Bank",
+                      annual_fee=2500, lounge_access=True,
+                      source_url="u", description="A premium lifestyle card with lounge access.")
+
+    merged = agent._dedupe_cards([sparse, rich])
+    assert len(merged) == 1
+    assert merged[0].annual_fee == 2500
+    assert merged[0].lounge_access is True
+
+
+# ---------------------------------------------------------------------------
+# Truncated-JSON salvage
+# ---------------------------------------------------------------------------
+
+def test_truncated_json_salvages_complete_cards():
+    """
+    A response cut off at the token limit used to discard every card in it.
+    """
+    truncated = (
+        '[{"name": "Card One", "issuer": "Bank A", "annual_fee": 500,'
+        ' "source_url": "u", "description": "First complete card."},'
+        '{"name": "Card Two", "issuer": "Bank B", "annual_fee": 1000,'
+        ' "source_url": "u", "description": "Second complete card."},'
+        '{"name": "Card Three", "issuer": "Bank C", "annual_f'
+    )
+    cards = agent._parse_cards_json(truncated, Region.IN, "u")
+    assert [c.name for c in cards] == ["Card One", "Card Two"]
+
+
+def test_unparseable_json_raises():
+    with pytest.raises(ValueError):
+        agent._parse_cards_json("I could not find any cards, sorry.", Region.US, "u")
+
+
+# ---------------------------------------------------------------------------
+# Numeric parsing (₹, commas, lakh/crore)
+# ---------------------------------------------------------------------------
+
+@pytest.mark.parametrize("text, expected", [
+    ("₹2,500", 2500), ("Rs. 500", 500), ("$95", 95), ("5k", 5000),
+    ("2.5 lakh", 250_000), ("1 crore", 10_000_000), ("12,499", 12499),
+    ("not disclosed", None), ("N/A", None), ("", None),
+])
+def test_parse_amount(text, expected):
+    assert parse_amount(text) == expected
+
+
+@pytest.mark.parametrize("query, expected", [
+    ("cards under ₹5000", "annual_fee.lte.5000"),
+    ("annual fee under 1000", "annual_fee.lte.1000"),
+    ("under 1000 annual fee", "annual_fee.lte.1000"),
+    ("cards below 2 lakh joining fee", "joining_fee.lte.200000"),
+    ("cards under $100", "annual_fee.lte.100"),
+    ("lifetime free cards", "annual_fee.eq.0"),
+    ("cards with lounge access", "lounge_access.eq.true"),
+])
+def test_sql_filter_extraction(query, expected):
+    """Rupee amounts were invisible to the router — no filter was produced."""
+    assert expected in (_build_sql_filter(query) or "")
+
+
+def test_apr_filter_ignores_rupee_scale_numbers():
+    """"under ₹5000" must not become an APR constraint of 5000%."""
+    assert "regular_apr_low" not in (_build_sql_filter("cards under ₹5000") or "")
+
+
+# ---------------------------------------------------------------------------
+# Chit-chat gate
+# ---------------------------------------------------------------------------
+
+@pytest.mark.parametrize("message", ["hi", "Hello!", "thanks", "ok", "  bye "])
+def test_chitchat_does_not_trigger_search(message):
+    assert is_card_query(message) is False
+    assert classify_intent(message).is_card_query is False
+
+
+@pytest.mark.parametrize("message", [
+    "best travel cards in India", "which card has no annual fee?",
+    "compare HDFC Regalia and ICICI Sapphiro",
+])
+def test_card_questions_trigger_search(message):
+    assert is_card_query(message) is True
+
+
+# ---------------------------------------------------------------------------
+# Card-type scoring
+# ---------------------------------------------------------------------------
+
+def test_card_type_prefers_strongest_signal():
+    """First-match-wins resolved this to 'travel' regardless of the fee wording."""
+    assert detect_card_type("no annual fee travel card") == "no_fee"
+    assert detect_card_type("lifetime free card with lounge access") == "no_fee"
 
 
 # ---------------------------------------------------------------------------

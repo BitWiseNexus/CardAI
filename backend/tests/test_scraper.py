@@ -72,31 +72,40 @@ class TestCreditCardModel:
         assert card.annual_fee == 0
         assert card.reward_multipliers.travel == 1.0
 
-    def test_apr_high_less_than_low_raises(self) -> None:
-        with pytest.raises(Exception):
-            CreditCard(
-                name="Bad Card",
-                issuer="Bank",
-                annual_fee=0,
-                regular_apr_low=30.0,
-                regular_apr_high=20.0,   # invalid
-                signup_bonus="None",
-                source_url="https://example.com",
-                description="Should fail.",
-            )
+    def test_inverted_apr_range_is_repaired(self) -> None:
+        """
+        A back-to-front APR range is a formatting slip in the source, not a
+        reason to discard an otherwise good card — so it's swapped, not raised.
+        """
+        card = CreditCard(
+            name="Bad Card",
+            issuer="Bank",
+            annual_fee=0,
+            regular_apr_low=30.0,
+            regular_apr_high=20.0,
+            signup_bonus="None",
+            source_url="https://example.com",
+            description="Inverted APR range.",
+        )
+        assert card.regular_apr_low == 20.0
+        assert card.regular_apr_high == 30.0
 
-    def test_negative_annual_fee_raises(self) -> None:
-        with pytest.raises(Exception):
-            CreditCard(
-                name="Bad Card",
-                issuer="Bank",
-                annual_fee=-50,   # invalid
-                regular_apr_low=19.99,
-                regular_apr_high=29.99,
-                signup_bonus="None",
-                source_url="https://example.com",
-                description="Should fail.",
-            )
+    def test_negative_annual_fee_becomes_unknown(self) -> None:
+        """
+        Must not clamp to 0 — that would advertise the card as free, which is
+        the failure this model's missing-data policy exists to prevent.
+        """
+        card = CreditCard(
+            name="Bad Card",
+            issuer="Bank",
+            annual_fee=-50,
+            regular_apr_low=19.99,
+            regular_apr_high=29.99,
+            signup_bonus="None",
+            source_url="https://example.com",
+            description="Nonsense fee value.",
+        )
+        assert card.annual_fee is None
 
 
 # ---------------------------------------------------------------------------
