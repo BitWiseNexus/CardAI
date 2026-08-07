@@ -306,12 +306,33 @@ def normalise_card_name(raw: str) -> str:
     return re.sub(r"\s+", " ", name).strip()
 
 
+# Words that carry no product identity once the issuer is known
+_GENERIC_NAME_WORDS = {
+    "credit", "card", "cards", "bank", "the", "a", "an", "of", "ltd", "limited",
+}
+
+
+def _slug(text: str) -> str:
+    return re.sub(r"[^a-z0-9]+", "", text.lower())
+
+
 def _identity_key(name: str, issuer: str) -> tuple[str, str]:
-    """Dedup key that ignores the optional 'Credit Card' suffix and punctuation."""
-    def slug(text: str) -> str:
-        text = re.sub(r"\b(credit\s+card|card)\b", " ", text.lower())
-        return re.sub(r"[^a-z0-9]+", "", text)
-    return slug(name), slug(issuer)
+    """
+    Dedup key ignoring punctuation, the "Credit Card" suffix, and word order.
+
+    Word order matters: "Amazon Pay ICICI Bank Credit Card" and "ICICI Amazon
+    Pay Credit Card" are one product that had become two rows. Issuer tokens
+    are stripped from the name so the same card named with and without its
+    bank prefix collapses, and the remaining tokens are sorted.
+    """
+    issuer_tokens = {t for t in re.split(r"[^a-z0-9]+", issuer.lower()) if t}
+    tokens = {
+        t for t in re.split(r"[^a-z0-9]+", name.lower())
+        if t and t not in _GENERIC_NAME_WORDS and t not in issuer_tokens
+    }
+    # Fall back to the raw slug if stripping left nothing distinctive
+    product = "-".join(sorted(tokens)) or _slug(name)
+    return product, _slug(issuer)
 
 
 def _loads_tolerant(text: str) -> list[Any]:

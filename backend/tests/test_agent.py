@@ -507,6 +507,75 @@ def test_card_type_prefers_strongest_signal():
 
 
 # ---------------------------------------------------------------------------
+# Explicit region beats the UI selector
+# ---------------------------------------------------------------------------
+
+def test_explicit_region_overrides_stale_selector():
+    """
+    Asking for US cards with the selector left on India returned Indian cards
+    and a reply claiming no US cards existed.
+    """
+    decision = classify_intent("best credit cards in the USA", region_override="IN")
+    assert decision.region == Region.US
+    assert decision.region_locked is True
+
+    decision = classify_intent("best credit cards in India", region_override="US")
+    assert decision.region == Region.IN
+
+
+def test_selector_still_wins_when_message_is_neutral():
+    decision = classify_intent("best cards with lounge access", region_override="IN")
+    assert decision.region == Region.IN
+    assert decision.region_locked is True
+
+
+def test_brand_names_do_not_override_the_selector():
+    """A bank name is a hint, not an instruction — only country words outrank."""
+    decision = classify_intent("how does the Chase Sapphire compare?", region_override="IN")
+    assert decision.region == Region.IN
+
+
+def test_cross_region_question_is_not_locked():
+    decision = classify_intent("compare US and India lounge cards", region_override="BOTH")
+    assert decision.region_locked is False
+
+
+@pytest.mark.parametrize("message, expected", [
+    ("best cards in the USA", Region.US),
+    ("Indian credit cards", Region.IN),
+    ("cards under ₹5000", Region.IN),
+    ("best cards", None),
+    ("compare US and India cards", None),  # both named — let the selector decide
+])
+def test_detect_explicit_region(message, expected):
+    from app.router import detect_explicit_region
+    assert detect_explicit_region(message) is expected
+
+
+# ---------------------------------------------------------------------------
+# Duplicate identity
+# ---------------------------------------------------------------------------
+
+@pytest.mark.parametrize("name_a, name_b, issuer", [
+    ("Amazon Pay ICICI Bank Credit Card", "ICICI Amazon Pay Credit Card", "ICICI Bank"),
+    ("SBI Card PRIME", "SBI Prime Credit Card", "SBI Cards"),
+    ("HDFC Regalia Gold", "Regalia Gold Credit Card", "HDFC Bank"),
+])
+def test_name_variants_share_an_identity(name_a, name_b, issuer):
+    """Word order and the bank prefix used to fork a second row per variant."""
+    assert agent._identity_key(name_a, issuer) == agent._identity_key(name_b, issuer)
+
+
+@pytest.mark.parametrize("name_a, name_b, issuer", [
+    ("HDFC Regalia", "HDFC Regalia Gold", "HDFC Bank"),
+    ("Axis Bank Select", "Axis Bank Horizon", "Axis Bank"),
+    ("SBI Card Elite", "SBI Card PRIME", "SBI Cards"),
+])
+def test_distinct_products_keep_separate_identities(name_a, name_b, issuer):
+    assert agent._identity_key(name_a, issuer) != agent._identity_key(name_b, issuer)
+
+
+# ---------------------------------------------------------------------------
 # Integration tests (real APIs — RUN_INTEGRATION=1)
 # ---------------------------------------------------------------------------
 

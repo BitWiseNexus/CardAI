@@ -333,6 +333,11 @@ class RouterDecision(BaseModel):
     semantic_query: str | None = Field(default=None, description="Cleaned semantic query for FAISS if mode includes vector")
     raw_intent: str = Field(..., description="The user's last message, unchanged")
     region: Region = Field(default=Region.US, description="Detected market for this query")
+    region_locked: bool = Field(
+        default=False,
+        description="True when the region was stated outright (message or selector), "
+                    "so SQL is hard-filtered to it rather than merely biased",
+    )
     card_type: str | None = Field(default=None, description="Detected card category hint")
     order_by: str | None = Field(default=None, description="Column to sort SQL results by")
     order_desc: bool = Field(default=False, description="Sort direction for order_by")

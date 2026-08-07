@@ -210,6 +210,35 @@ def detect_region(message: str) -> Region:
     return Region.IN if india_hits > us_hits else Region.US
 
 
+def detect_explicit_region(message: str) -> Region | None:
+    """
+    Detect a region the user named outright, as opposed to one inferred from
+    brand names. Returns None when the message doesn't say.
+
+    This outranks the UI selector. Asking "best credit cards in the USA" while
+    the selector still sits on India returned Indian cards and a reply saying
+    no US cards existed — the sticky toggle silently beat an explicit request.
+    Only unambiguous country/currency words count; "chase" or "hdfc" are hints,
+    not instructions, and stay with the weaker `detect_region` scoring.
+    """
+    msg = message.lower()
+    us = any(re.search(p, msg) for p in (
+        r"\busa\b", r"\bu\.s\.a?\b", r"\bunited\s+states\b",
+        r"\bamerica\b", r"\bamerican\b", r"\bus\s+cards?\b", r"\bin\s+the\s+us\b",
+    ))
+    # A bare "US" is only a country when capitalised; lowercase "us" is the
+    # pronoun ("tell us about…"), which must not flip the region.
+    us = us or bool(re.search(r"\bUS\b", message))
+    india = any(re.search(p, msg) for p in (
+        r"\bindia\b", r"\bindian\b", r"\binr\b", r"\brupees?\b", r"₹",
+    ))
+    if us and not india:
+        return Region.US
+    if india and not us:
+        return Region.IN
+    return None  # both or neither — let the selector decide
+
+
 def detect_card_type(message: str) -> str | None:
     """
     Returns the best-supported card category, or None.
@@ -346,10 +375,16 @@ def classify_intent(user_message: str, region_override: str | None = None) -> Ro
     sql_filter = _build_sql_filter(user_message) if mode in ("sql", "hybrid") else None
     semantic_query = user_message if mode in ("vector", "hybrid") else None
 
-    if region_override in (Region.US.value, Region.IN.value):
-        region = Region(region_override)
+    # Precedence: what the user said > what the selector says > brand inference.
+    explicit_region = detect_explicit_region(user_message)
+    if explicit_region is not None:
+        region, region_locked = explicit_region, True
+    elif region_override in (Region.US.value, Region.IN.value):
+        region, region_locked = Region(region_override), True
     else:
-        region = detect_region(user_message)
+        # 'BOTH' or unset: bias retrieval without hard-filtering, because an
+        # inferred region is a guess and a wrong guess used to empty the results.
+        region, region_locked = detect_region(user_message), False
 
     card_type = detect_card_type(user_message)
     order_by, order_desc = _pick_ordering(user_message, card_type)
@@ -360,6 +395,7 @@ def classify_intent(user_message: str, region_override: str | None = None) -> Ro
         semantic_query=semantic_query,
         raw_intent=user_message,
         region=region,
+        region_locked=region_locked,
         card_type=card_type,
         order_by=order_by,
         order_desc=order_desc,
@@ -367,9 +403,9 @@ def classify_intent(user_message: str, region_override: str | None = None) -> Ro
     )
 
     log.info(
-        "Local router: mode=%s | region=%s | card_type=%s | order=%s%s | card_query=%s | filter=%s",
-        mode, region.value, card_type, order_by, " desc" if order_desc else "",
-        decision.is_card_query, sql_filter,
+        "Local router: mode=%s | region=%s%s | card_type=%s | order=%s%s | card_query=%s | filter=%s",
+        mode, region.value, " (locked)" if region_locked else "", card_type,
+        order_by, " desc" if order_desc else "", decision.is_card_query, sql_filter,
     )
     return decision
 
@@ -395,7 +431,7 @@ async def retrieve(
         every result away.
     """
     decision = decision or classify_intent(user_message, region_override=region_override)
-    region_locked = region_override in (Region.US.value, Region.IN.value)
+    region_locked = decision.region_locked
     region_value = decision.region.value
 
     sql_results: list[dict[str, Any]] = []
@@ -443,6 +479,13 @@ async def retrieve(
             )
         except Exception:  # noqa: BLE001
             pass
+
+    # The FAISS metadata is a snapshot taken when the index was last built, so
+    # semantic hits can carry stale field values while SQL hits are live —
+    # exactly the kind of split-brain that reports a corrected fee as "free".
+    # Re-read the winning rows from the DB before they reach the prompt.
+    if vector_results:
+        vector_results = await _to_thread(db.hydrate_cards, vector_results)
 
     return {
         "decision": decision,
@@ -540,8 +583,13 @@ def _format_card(card: dict[str, Any], label: str) -> str:
 
     annual_fee = _money(card, card.get("annual_fee"))
     if annual_fee is not None:
-        is_free = float(card["annual_fee"]) == 0
-        facts.append("Annual Fee: none (lifetime free)" if is_free else f"Annual Fee: {annual_fee}")
+        if float(card["annual_fee"]) != 0:
+            facts.append(f"Annual Fee: {annual_fee}")
+        else:
+            # "Lifetime free" is Indian market vocabulary; US cards just say
+            # "no annual fee", and the model echoes whichever phrase it's given.
+            facts.append("Annual Fee: none (lifetime free)" if region == "IN"
+                         else "Annual Fee: none (no annual fee)")
 
     joining_fee = _money(card, card.get("joining_fee"))
     if joining_fee is not None and region == "IN":

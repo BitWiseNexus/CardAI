@@ -267,6 +267,39 @@ def get_all_cards(limit: int | None = None, page_size: int = 1000) -> list[dict[
     return rows[:limit] if limit is not None else rows
 
 
+def hydrate_cards(cards: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """
+    Refresh a list of card dicts from the database, preserving order.
+
+    Vector hits come from the FAISS metadata snapshot, which is only as current
+    as the last index build. Re-reading them keeps semantic results consistent
+    with SQL results. Non-card keys added by the caller (similarity_score) are
+    carried over. Falls back to the input on any failure — stale data still
+    beats no data.
+    """
+    ids = [c["id"] for c in cards if c.get("id") is not None]
+    if not ids:
+        return cards
+
+    try:
+        response = get_client().table(CARDS_TABLE).select("*").in_("id", ids).execute()
+    except Exception as exc:  # noqa: BLE001
+        log.warning("Could not refresh vector hits from DB (%s) — using snapshot", exc)
+        return cards
+
+    live = {row["id"]: row for row in (response.data or [])}
+    refreshed: list[dict[str, Any]] = []
+    for card in cards:
+        row = live.get(card.get("id"))
+        if row is None:
+            continue  # deleted since the index was built — don't cite it
+        merged = dict(row)
+        if "similarity_score" in card:
+            merged["similarity_score"] = card["similarity_score"]
+        refreshed.append(merged)
+    return refreshed
+
+
 def count_cards_by_region() -> dict[str, int]:
     """Row counts per region — surfaced on /health."""
     client = get_client()
