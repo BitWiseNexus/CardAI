@@ -49,9 +49,15 @@ DEFAULT_GENERATION_CHAIN = (
     "cerebras:gpt-oss-120b,"
     "gemini:gemini-2.5-flash-lite"
 )
+# Extraction leads with Cerebras, not Groq. Groq's free tier caps at 12,000
+# tokens per minute and counts requested completion tokens against it, so a
+# structured extraction (a few thousand tokens of search results plus a large
+# JSON array to write back) 413s every time. Cerebras allows ~1M tokens/day and
+# handles the same payload in about five seconds. Groq stays first for
+# generation, where the payload is small and its speed is the whole point.
 DEFAULT_EXTRACTION_CHAIN = (
-    "groq:llama-3.3-70b-versatile,"
     "cerebras:gpt-oss-120b,"
+    "groq:llama-3.3-70b-versatile,"
     "gemini:gemini-2.5-flash-lite"
 )
 

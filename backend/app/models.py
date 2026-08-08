@@ -130,6 +130,30 @@ def _optional_text(value: Any) -> str | None:
     return None if cleaned.lower() in _MISSING_TOKENS else cleaned
 
 
+_TRUE_TOKENS = {"yes", "y", "true", "1", "available", "included", "complimentary"}
+
+
+def _flag(value: Any) -> bool:
+    """
+    Coerce a boolean-ish field, treating unknown as False.
+
+    Models emit `null` for flags that don't apply — `fuel_surcharge_waiver` on
+    a US card, say. A strict bool rejected the whole card over it, and an
+    entire 20-card US extraction was discarded for exactly this reason. For a
+    benefit flag, "not stated" and "not offered" are the same answer, so unlike
+    the numeric fields there's nothing lost by defaulting to False.
+    """
+    if isinstance(value, bool):
+        return value
+    if value is None:
+        return False
+    if isinstance(value, str):
+        return value.strip().lower() in _TRUE_TOKENS
+    if isinstance(value, (int, float)):
+        return bool(value)
+    return False
+
+
 def _multiplier(value: Any) -> float:
     """Reward multipliers default to 1.0 — 'no bonus category' really is 1x."""
     parsed = parse_amount(value)
@@ -142,6 +166,7 @@ OptionalAmount = Annotated[float | None, BeforeValidator(_optional_amount)]
 OptionalVisits = Annotated[int | None, BeforeValidator(_optional_visits)]
 OptionalText = Annotated[str | None, BeforeValidator(_optional_text)]
 Multiplier = Annotated[float, BeforeValidator(_multiplier)]
+Flag = Annotated[bool, BeforeValidator(_flag)]
 
 CREDIT_TIERS = ("Excellent", "Good", "Fair", "Poor")
 
@@ -186,7 +211,7 @@ class CreditCard(BaseModel):
         default=None, description="Estimated value of the signup bonus in the card's own currency"
     )
     reward_multipliers: RewardMultipliers = Field(default_factory=RewardMultipliers)
-    lounge_access: bool = Field(default=False, description="Airport lounge access included")
+    lounge_access: Flag = Field(default=False, description="Airport lounge access included")
     foreign_transaction_fee: OptionalAmount = Field(
         default=None, description="Foreign transaction fee as a percentage"
     )
@@ -205,7 +230,7 @@ class CreditCard(BaseModel):
     reward_rate_description: OptionalText = Field(
         default=None, description='e.g. "5 reward points per ₹150"'
     )
-    fuel_surcharge_waiver: bool = Field(default=False, description="Fuel surcharge waiver (India)")
+    fuel_surcharge_waiver: Flag = Field(default=False, description="Fuel surcharge waiver (India)")
     domestic_lounge_access: OptionalVisits = Field(
         default=None, description="Free domestic lounge visits per quarter (-1 = unlimited)"
     )

@@ -118,6 +118,13 @@ CREATE TABLE IF NOT EXISTS search_cache (
     PRIMARY KEY (region, card_type)
 );
 
+-- The backend writes this ledger with the anon key, same as credit_cards.
+-- Supabase turns RLS on for new tables, which silently rejected every write
+-- ("new row violates row-level security policy") — the agent then kept
+-- re-searching because nothing ever recorded that a search had completed.
+-- Matches the credit_cards posture; tighten both together when enabling RLS.
+ALTER TABLE search_cache DISABLE ROW LEVEL SECURITY;
+
 -- ============================================================
 -- Indexes for common query patterns
 -- ============================================================

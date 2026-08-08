@@ -15,6 +15,7 @@ from __future__ import annotations
 import logging
 import os
 import threading
+import time
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
@@ -33,9 +34,29 @@ GENERIC_CARD_TYPE = "_generic"
 _client: Client | None = None
 _client_lock = threading.Lock()
 
-# Set once if the search_cache table is missing, so we stop retrying it every
-# request and fall back to the data_fetched_at heuristic instead.
-_search_cache_available = True
+# When the search_cache table is missing we fall back to the data_fetched_at
+# heuristic rather than probing it on every request. The suppression is a
+# cooldown, not a permanent latch: a server started before docs/schema.sql was
+# applied used to disable the ledger for its whole lifetime, so searches kept
+# running against the coarse region-wide TTL and never recorded themselves.
+_search_cache_retry_after: float = 0.0
+SEARCH_CACHE_RETRY_SECONDS = 300.0
+
+
+def _search_cache_usable() -> bool:
+    return time.monotonic() >= _search_cache_retry_after
+
+
+def _suppress_search_cache(exc: Exception) -> None:
+    global _search_cache_retry_after
+    first_time = _search_cache_usable()
+    _search_cache_retry_after = time.monotonic() + SEARCH_CACHE_RETRY_SECONDS
+    if first_time:
+        log.warning(
+            "search_cache unavailable (%s) — using the data_fetched_at fallback and "
+            "retrying in %.0fs. Apply docs/schema.sql (python -m scripts.migrate) "
+            "to enable per-card-type caching.", exc, SEARCH_CACHE_RETRY_SECONDS,
+        )
 
 
 def get_client() -> Client:
@@ -156,6 +177,7 @@ def upsert_cards(cards: list[CreditCard], chunk_size: int = 25) -> list[dict[str
             )
             rows = [{k: v for k, v in row.items() if k in columns} for row in rows]
 
+    rows = _preserve_known_values(rows)
     upserted: list[dict[str, Any]] = []
 
     for start in range(0, len(rows), chunk_size):
@@ -176,6 +198,69 @@ def upsert_cards(cards: list[CreditCard], chunk_size: int = 25) -> list[dict[str
 
     log.info("Upserted %d/%d card(s) to Supabase", len(upserted), len(rows))
     return upserted
+
+
+# Columns a re-extraction may legitimately leave blank without meaning
+# "this value was withdrawn". Not included: description and source_url, which
+# every extraction always produces and which should track the latest source.
+_PRESERVE_IF_MISSING = (
+    "annual_fee", "joining_fee", "regular_apr_low", "regular_apr_high",
+    "signup_bonus", "signup_bonus_value_usd", "signup_bonus_value_local",
+    "foreign_transaction_fee", "credit_score_required", "reward_type",
+    "reward_rate_description", "milestone_benefits",
+    "domestic_lounge_access", "international_lounge_access",
+)
+
+
+def _preserve_known_values(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """
+    Don't let a NULL from a fresh extraction erase a fact already on record.
+
+    Upserts overwrite the whole row, so a search whose source page happened not
+    to quote the annual fee replaced a known $550 with NULL, and the card went
+    from "costs $550" to "not disclosed". A later search re-learning the value
+    would fix it, but in the meantime the answer got worse. Only fields the new
+    extraction left empty are back-filled; anything it did state wins.
+    """
+    names = [r["name"] for r in rows if r.get("name")]
+    if not names:
+        return rows
+
+    try:
+        response = (
+            get_client()
+            .table(CARDS_TABLE)
+            .select("*")
+            .in_("name", names)
+            .execute()
+        )
+    except Exception as exc:  # noqa: BLE001 — merging is an improvement, not a requirement
+        log.warning("Could not read existing rows to merge (%s) — writing as-is", exc)
+        return rows
+
+    existing = {
+        (row.get("name"), row.get("issuer")): row for row in (response.data or [])
+    }
+    if not existing:
+        return rows
+
+    filled = 0
+    for row in rows:
+        prior = existing.get((row.get("name"), row.get("issuer")))
+        if not prior:
+            continue
+        for column in _PRESERVE_IF_MISSING:
+            if row.get(column) is None and prior.get(column) is not None:
+                row[column] = prior[column]
+                filled += 1
+        # A benefit previously recorded as present shouldn't silently vanish
+        for column in ("lounge_access", "fuel_surcharge_waiver"):
+            if prior.get(column) and not row.get(column):
+                row[column] = True
+
+    if filled:
+        log.info("Preserved %d known value(s) the new extraction left blank", filled)
+    return rows
 
 
 def _typed(value: str) -> Any:
@@ -342,12 +427,10 @@ def is_search_stale(
       permanently stale and fired Tavily on literally every message. Empty
       results are now recorded too, with a shorter retry window.
     """
-    global _search_cache_available
-
     region_value = region.value if isinstance(region, Region) else region
     slice_type = _normalise_card_type(card_type)
 
-    if _search_cache_available:
+    if _search_cache_usable():
         try:
             response = (
                 get_client()
@@ -376,18 +459,14 @@ def is_search_stale(
             )
             return stale
         except Exception as exc:  # noqa: BLE001
-            _search_cache_available = False
-            log.warning(
-                "search_cache table unavailable (%s) — falling back to data_fetched_at. "
-                "Run scripts/migrate.py to enable per-card-type caching.", exc,
-            )
+            _suppress_search_cache(exc)
 
     return _is_region_stale_fallback(region_value, hours)
 
 
 def mark_search_complete(region: Region | str, card_type: str | None, cards_found: int) -> None:
     """Record a completed search so the TTL starts, even when it found nothing."""
-    if not _search_cache_available:
+    if not _search_cache_usable():
         return
     region_value = region.value if isinstance(region, Region) else region
     try:
@@ -401,7 +480,7 @@ def mark_search_complete(region: Region | str, card_type: str | None, cards_foun
             on_conflict="region,card_type",
         ).execute()
     except Exception as exc:  # noqa: BLE001 — never break the chat over bookkeeping
-        log.warning("Could not record search cache entry: %s", exc)
+        _suppress_search_cache(exc)
 
 
 def _parse_ts(raw: Any) -> datetime | None:

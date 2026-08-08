@@ -385,6 +385,31 @@ def test_lounge_facts_are_consistent():
     assert "international unlimited per year" in block
 
 
+def test_null_boolean_flags_do_not_reject_card():
+    """
+    A US card has no fuel-surcharge concept, so models emit null for it. Strict
+    bools rejected the card outright — an entire 20-card US extraction was
+    discarded over this one field.
+    """
+    raw = ('[{"name": "Null Flag Card", "issuer": "Some Bank",'
+           ' "fuel_surcharge_waiver": null, "lounge_access": null,'
+           ' "source_url": "u", "description": "A US card with null flags."}]')
+    cards = agent._parse_cards_json(raw, Region.US, "u")
+    assert len(cards) == 1
+    assert cards[0].fuel_surcharge_waiver is False
+    assert cards[0].lounge_access is False
+
+
+@pytest.mark.parametrize("value, expected", [
+    ("yes", True), ("Yes", True), ("true", True), ("included", True),
+    ("no", False), ("N/A", False), (None, False), (1, True), (0, False),
+])
+def test_boolean_coercion(value, expected):
+    card = CreditCard(name="Flag Card", issuer="Bank", source_url="u",
+                      description="Testing flag coercion.", lounge_access=value)
+    assert card.lounge_access is expected
+
+
 def test_off_vocabulary_credit_score_does_not_reject_card():
     """A "750+" tier used to fail the DB CHECK and drop the whole upsert batch."""
     raw = ('[{"name": "Score Card", "issuer": "Some Bank", "credit_score_required": "750+",'
