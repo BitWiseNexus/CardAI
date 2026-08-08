@@ -38,6 +38,8 @@ frontend/.env
 .claude/
 context.md
 phase3_prompt.md
+WORKFLOW.md
+*.pdf
 
 # OS
 .DS_Store
