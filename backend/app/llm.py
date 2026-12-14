@@ -6,7 +6,7 @@ OpenAI-compatible providers. A request walks the chain until one
 provider answers; rate-limited or failing providers are skipped.
 
 Default chains (override via GENERATION_CHAIN / EXTRACTION_CHAIN env):
-  1. groq:llama-3.3-70b-versatile   — 1,000 req/day free, ~300 tok/s
+  1. groq:openai/gpt-oss-120b       — free tier, fastest hop
   2. cerebras:gpt-oss-120b          — 1M tokens/day free
   3. gemini:gemini-2.5-flash-lite   — last resort (low daily quota)
 
@@ -44,8 +44,11 @@ PROVIDER_KEY_ENV: dict[str, str] = {
     "gemini": "GEMINI_API_KEY",
 }
 
+# Groq retired llama-3.3-70b-versatile (404 model_not_found), which left the
+# first hop dead on every request. Model IDs here must match the provider's
+# live /models list — a retired ID fails over silently and is easy to miss.
 DEFAULT_GENERATION_CHAIN = (
-    "groq:llama-3.3-70b-versatile,"
+    "groq:openai/gpt-oss-120b,"
     "cerebras:gpt-oss-120b,"
     "gemini:gemini-2.5-flash-lite"
 )
@@ -57,7 +60,7 @@ DEFAULT_GENERATION_CHAIN = (
 # generation, where the payload is small and its speed is the whole point.
 DEFAULT_EXTRACTION_CHAIN = (
     "cerebras:gpt-oss-120b,"
-    "groq:llama-3.3-70b-versatile,"
+    "groq:openai/gpt-oss-120b,"
     "gemini:gemini-2.5-flash-lite"
 )
 

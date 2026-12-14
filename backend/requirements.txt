@@ -1,19 +1,25 @@
 # CardAI — production dependencies
-fastapi>=0.115.0
-uvicorn[standard]>=0.32.0
-pydantic>=2.10.0
-python-dotenv>=1.0.0
-httpx>=0.28.0
+#
+# Pinned exactly, on purpose. These were open-ended (`>=`), so every fresh
+# Render build installed whatever was newest that day. openai 3.x swapped its
+# HTTP layer and rejects the httpx.Timeout that app/llm.py passes, which fails
+# every LLM call — a redeploy would have taken the chat down. Bump these
+# deliberately, run the tests, then deploy.
+fastapi==0.136.3
+uvicorn[standard]==0.49.0
+pydantic==2.13.4
+python-dotenv==1.2.2
+httpx==0.28.1
 
 # Retrieval
-supabase>=2.10.0
-faiss-cpu>=1.14.2
-numpy>=2.0.0
+supabase==2.31.0
+faiss-cpu==1.14.2
+numpy==2.4.6
 
 # LLM providers (OpenAI-compatible chain: Groq / Cerebras / Gemini)
-openai>=1.55.0
+openai==2.41.1
 # Embeddings (gemini-embedding-001)
-google-genai>=0.8.0
+google-genai==2.8.0
 
 # Web search agent
-tavily-python>=0.3.0
+tavily-python==0.7.26
