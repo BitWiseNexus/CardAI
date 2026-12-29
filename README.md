@@ -82,7 +82,7 @@ RUN_INTEGRATION=1 pytest     # adds live Tavily + LLM integration tests
 The repo ships with a [render.yaml](render.yaml) blueprint:
 
 1. Push to GitHub, then in Render: **New → Blueprint** → select the repo.
-2. Fill in the secret env vars when prompted (`GROQ_API_KEY`, `GEMINI_API_KEY`, `TAVILY_API_KEY`, `SUPABASE_URL`, `SUPABASE_ANON_KEY`, …).
+2. Fill in the secret env vars when prompted (`GROQ_API_KEY`, `GEMINI_API_KEY`, `TAVILY_API_KEY`, `SUPABASE_URL`, `SUPABASE_SERVICE_ROLE_KEY`, …).
 3. After the first deploy, note the service URL (e.g. `https://cardai-api.onrender.com`).
 
 Railway works too — a `backend/Procfile` is included; set the same env vars.

@@ -118,12 +118,7 @@ CREATE TABLE IF NOT EXISTS search_cache (
     PRIMARY KEY (region, card_type)
 );
 
--- The backend writes this ledger with the anon key, same as credit_cards.
--- Supabase turns RLS on for new tables, which silently rejected every write
--- ("new row violates row-level security policy") — the agent then kept
--- re-searching because nothing ever recorded that a search had completed.
--- Matches the credit_cards posture; tighten both together when enabling RLS.
-ALTER TABLE search_cache DISABLE ROW LEVEL SECURITY;
+-- Access rules for this table are in the Row-Level Security section below.
 
 -- ============================================================
 -- Indexes for common query patterns
@@ -159,9 +154,16 @@ UPDATE credit_cards SET signup_bonus_value_usd = NULL
  WHERE region = 'IN' AND signup_bonus_value_usd = 0;
 
 -- ============================================================
--- Row-Level Security (enable for production)
+-- Row-Level Security
 -- ============================================================
--- ALTER TABLE credit_cards ENABLE ROW LEVEL SECURITY;
--- CREATE POLICY "public read" ON credit_cards FOR SELECT USING (true);
--- CREATE POLICY "service write" ON credit_cards FOR ALL
---   USING (auth.role() = 'service_role');
+-- The backend connects with SUPABASE_SERVICE_ROLE_KEY, which bypasses RLS.
+-- Set that key BEFORE applying this: a backend still on the anon key can no
+-- longer store cards or record searches once RLS is on.
+ALTER TABLE credit_cards ENABLE ROW LEVEL SECURITY;
+ALTER TABLE search_cache ENABLE ROW LEVEL SECURITY;
+
+-- Card data is public information; only writes need protecting.
+DROP POLICY IF EXISTS "public read" ON credit_cards;
+CREATE POLICY "public read" ON credit_cards FOR SELECT USING (true);
+
+-- search_cache deliberately has no policy: only the backend may touch it.

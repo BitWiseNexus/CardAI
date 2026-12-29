@@ -68,10 +68,20 @@ def get_client() -> Client:
     with _client_lock:
         if _client is None:
             url = os.environ.get("SUPABASE_URL")
-            key = os.environ.get("SUPABASE_ANON_KEY")
+            # The anon key is public by design, so RLS treats this backend like
+            # any stranger when it is used. Writes need the service-role key,
+            # which bypasses RLS and must never reach the frontend.
+            key = os.environ.get("SUPABASE_SERVICE_ROLE_KEY")
+            if not key:
+                key = os.environ.get("SUPABASE_ANON_KEY")
+                if key:
+                    log.warning(
+                        "SUPABASE_SERVICE_ROLE_KEY not set — using the anon key. "
+                        "Writes fail once row-level security is enabled."
+                    )
             if not url or not key:
                 raise EnvironmentError(
-                    "SUPABASE_URL and SUPABASE_ANON_KEY must be set in your .env file."
+                    "SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY must be set in your .env file."
                 )
             _client = create_client(url, key)
     return _client
